@@ -56,12 +56,12 @@ MLG_BASE_DIMS_M: np.ndarray = np.array([3.4, 1.5, 1.2], dtype=float)
 MLG_BASE_MASS_KG: float = 1950.0
 
 # Outboard Elevon Actuator Housing per unit (length, width, height) in metres and mass in kg
-# Standard compact electromechanical / rotary actuator dimensions for outboard elevon installation
-ACTUATOR_BASE_LENGTH_M: float = float(os.environ.get('ACTUATOR_BASE_LENGTH_M', '0.40'))
-ACTUATOR_BASE_WIDTH_M: float = float(os.environ.get('ACTUATOR_BASE_WIDTH_M', '0.16'))
-ACTUATOR_BASE_HEIGHT_M: float = float(os.environ.get('ACTUATOR_BASE_HEIGHT_M', '0.06'))
+# Standard wide-body transport primary flight control electro-hydrostatic / servo-actuator envelope
+ACTUATOR_BASE_LENGTH_M: float = float(os.environ.get('ACTUATOR_BASE_LENGTH_M', '0.85'))
+ACTUATOR_BASE_WIDTH_M: float = float(os.environ.get('ACTUATOR_BASE_WIDTH_M', '0.25'))
+ACTUATOR_BASE_HEIGHT_M: float = float(os.environ.get('ACTUATOR_BASE_HEIGHT_M', '0.10'))
 ACTUATOR_BASE_DIMS_M: np.ndarray = np.array([ACTUATOR_BASE_LENGTH_M, ACTUATOR_BASE_WIDTH_M, ACTUATOR_BASE_HEIGHT_M], dtype=float)
-ACTUATOR_MASS_KG: float = float(os.environ.get('ACTUATOR_MASS_KG', '20.0'))
+ACTUATOR_MASS_KG: float = float(os.environ.get('ACTUATOR_MASS_KG', '45.0'))
 ACTUATOR_HEIGHT_FLOOR: float = float(os.environ.get('ACTUATOR_HEIGHT_FLOOR', '0.70'))
 ACTUATOR_SPAN_FRACTIONS: Tuple[float, ...] = (0.65, 0.85)
 ACTUATOR_CHORD_FRACTION: float = 0.60

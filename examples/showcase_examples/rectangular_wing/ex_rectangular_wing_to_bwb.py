@@ -153,8 +153,8 @@ geonic_method = os.environ.get('GEONIC_METHOD', os.environ.get('GEONIC_MESH', ge
 #   List of active subsystems to package inside the airframe.
 #   Options: any subset of ['nlg', 'mlg', 'actuators', 'apu']
 #   Legacy string modes ('none', 'landing_gear', 'full') are also supported.
-# active_subsystems: list[str] = ['nlg', 'mlg', 'actuators', 'apu']
-active_subsystems: list[str] = []
+active_subsystems: list[str] = ['nlg', 'mlg', 'actuators', 'apu']
+# active_subsystems: list[str] = []
 if 'GEONIC_SUBSYSTEMS' in os.environ:
     active_subsystems = [s.strip().lower() for s in os.environ['GEONIC_SUBSYSTEMS'].replace(',', ' ').split() if s.strip()]
 elif 'GEONIC_SUBSYSTEM_MODE' in os.environ:
