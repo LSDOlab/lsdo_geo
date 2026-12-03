@@ -301,3 +301,76 @@ def test_karman_tsien_rh_derivatives():
     # Relative difference check
     rel_err = abs(dcd_dcp_analytic[0] - dcd_dcp0_fd) / (abs(dcd_dcp0_fd) + 1e-12)
     assert rel_err < 1e-4, f"Derivative error: analytic={dcd_dcp_analytic[0]}, fd={dcd_dcp0_fd}, rel_err={rel_err}"
+
+
+def test_karman_tsien_rh_swept_plane_consistency():
+    """Verify swept-plane KT reduces compressibility inflation on highly swept panels."""
+    num_aero = 2
+    num_panels = 10
+    num_drag = 6
+
+    W_strip = np.zeros((num_aero, num_panels))
+    W_strip[0, :5] = 1.0
+    W_strip[1, 5:] = 1.0
+    y_strip_centers = np.array([0.25, 0.75])
+    y_drag_centers = np.linspace(0.1, 0.9, num_drag)
+    M_interp_drag = np.ones((num_drag, num_aero)) / num_aero
+
+    mapping = build_panel_strip_wave_mapping(
+        W_strip=W_strip,
+        M_interp_drag=M_interp_drag,
+        y_strip_centers=y_strip_centers,
+        y_drag_centers=y_drag_centers,
+    )
+
+    cp0_incomp = np.array([-0.45, -0.35, -0.25, -0.10, 0.10, -0.45, -0.35, -0.25, -0.10, 0.10])
+    areas = np.full(num_panels, 0.2)
+
+    def eval_mode(sweep_deg, swept_flag, cp0_vals):
+        rec = csdl.Recorder()
+        rec.start()
+        cp0_var = csdl.Variable(value=cp0_vals)
+        mach_v = 0.75
+        beta_inf = np.sqrt(1.0 - mach_v**2)
+        cp_var = csdl.Variable(value=cp0_vals / beta_inf)
+        res = evaluate_wave_drag_karman_tsien_rh(
+            cp_right=cp_var,
+            panel_area_right=csdl.Variable(value=areas),
+            strip_sweep_halfchord=csdl.Variable(value=np.full(num_drag, np.radians(sweep_deg))),
+            strip_area=csdl.Variable(value=np.full(num_drag, 1.0)),
+            total_strip_area=csdl.Variable(value=np.array([6.0])),
+            mach_node=csdl.Variable(value=np.array([mach_v])),
+            q_node=csdl.Variable(value=np.array([10000.0])),
+            planform_area=csdl.Variable(value=np.array([6.0])),
+            wave_panel_mapping=mapping,
+            M_interp_drag=M_interp_drag,
+            W_strip=W_strip,
+            dy_aero_dyn=csdl.Variable(value=np.array([0.5, 0.5])),
+            local_chord_drag=csdl.Variable(value=np.full(num_drag, 2.0)),
+            cp_incomp_right=cp0_var,
+            swept_kt=swept_flag,
+        )
+        rec.stop()
+        sim = csdl.experimental.JaxSimulator(recorder=rec, additional_inputs=[cp0_var], additional_outputs=[res['CD_wave'], res['strip_M_n_max']], gpu=False)
+        sim.run()
+        return float(np.asarray(sim[res['CD_wave']]).item()), float(np.max(sim[res['strip_M_n_max']]))
+
+    # 1. Zero sweep: swept_kt and isotropic KT must agree identically
+    cd_0_swept, mn_0_swept = eval_mode(0.0, True, cp0_incomp)
+    cd_0_iso, mn_0_iso = eval_mode(0.0, False, cp0_incomp)
+    assert cd_0_swept == pytest.approx(cd_0_iso, rel=1e-4)
+    assert mn_0_swept == pytest.approx(mn_0_iso, rel=1e-4)
+
+    # 2. Fixed section normal pressure Cp0_n at 55 deg sweep -> Cp0 scales by cos^2(55 deg)
+    cp0_yawed_55 = cp0_incomp * (np.cos(np.radians(55.0)) ** 2)
+    cd_55_swept, mn_55_swept = eval_mode(55.0, True, cp0_yawed_55)
+    assert mn_55_swept < 0.70
+    assert cd_55_swept < 1e-6
+    assert cd_55_swept < cd_0_swept
+
+    # 3. At high sweep (55 deg) and fixed global suction spike Cp0 = -0.80 (Cp0_n = -2.43),
+    # true constant-Vt normal-plane KT predicts higher M_n than naive M_loc * cos(Lambda)
+    cp0_spike = np.full(num_panels, -0.80)
+    _, mn_55_spike_swept = eval_mode(55.0, True, cp0_spike)
+    _, mn_55_spike_iso = eval_mode(55.0, False, cp0_spike)
+    assert mn_55_spike_swept > mn_55_spike_iso
