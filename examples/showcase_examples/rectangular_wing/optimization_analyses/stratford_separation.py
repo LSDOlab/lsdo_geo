@@ -84,56 +84,60 @@ def build_stratford_topology(
     # Spanwise collocation coordinates: station_span_y normalized by b_tip_ref
     v_colloc = np.clip(station_span_y / b_tip_ref, 0.0, 1.0)
 
-    # 1. Chordwise B-Spline Space: Degree 2 (Quadratic), N_CP_U = 6
-    # Clamped knot vector: 3 zeros, 3 interior knots, 3 ones
+    # 1. Chordwise B-Spline Space: Degree 2 (Quadratic)
+    n_cp_u = N_CP_U
     knots_u = np.concatenate([
         [0.0, 0.0, 0.0],
-        np.linspace(0.0, 1.0, 5)[1:-1],
+        np.linspace(0.0, 1.0, n_cp_u - 1)[1:-1],
         [1.0, 1.0, 1.0]
     ])
     space_u = lfs.BSplineSpace(
         num_parametric_dimensions=1,
         degree=2,
-        coefficients_shape=(N_CP_U,),
+        coefficients_shape=(n_cp_u,),
         knots=(knots_u,),
     )
     Bu = space_u.compute_basis_matrix(u_colloc.reshape(-1, 1)).toarray()
-    Mu_inv = np.linalg.pinv(Bu)  # Shape (6, 20)
+    Mu_inv = np.linalg.pinv(Bu)
 
-    # 2. Spanwise B-Spline Space: Degree 3 (Cubic), N_CP_V = 8
-    # Clamped knot vector: 4 zeros, 4 interior knots, 4 ones
+    # 2. Spanwise B-Spline Space: Degree 3 (Cubic)
+    # Keep N_CP_V=8 for <=8 FFD stations (preserving legacy test/run behavior),
+    # and scale up for >8 FFD stations so separation isn't under-resolved.
+    n_cp_v = N_CP_V if num_ffd_stations <= N_CP_V else min(num_ffd_stations + 2, max(N_CP_V, num_mesh_stations))
     knots_v = np.concatenate([
         [0.0, 0.0, 0.0, 0.0],
-        np.linspace(0.0, 1.0, 6)[1:-1],
+        np.linspace(0.0, 1.0, n_cp_v - 2)[1:-1],
         [1.0, 1.0, 1.0, 1.0]
     ])
     space_v = lfs.BSplineSpace(
         num_parametric_dimensions=1,
         degree=3,
-        coefficients_shape=(N_CP_V,),
+        coefficients_shape=(n_cp_v,),
         knots=(knots_v,),
     )
     Bv = space_v.compute_basis_matrix(v_colloc.reshape(-1, 1)).toarray()
     # Enforce root symmetry: dS/dv(0) = 0 -> C_{:, 0} = C_{:, 1}
-    d_root_v = np.zeros((1, N_CP_V))
+    d_root_v = np.zeros((1, n_cp_v))
     d_root_v[0, 0] = -1.0
     d_root_v[0, 1] = 1.0
     Bv_sys = np.vstack([Bv, d_root_v])
-    Mv_inv = np.linalg.pinv(Bv_sys)  # Shape (8, num_mesh_stations + 1)
-    Mv_inv_T = Mv_inv.T              # Shape (num_mesh_stations + 1, 8)
+    Mv_inv = np.linalg.pinv(Bv_sys)
+    Mv_inv_T = Mv_inv.T
 
     # 3. 2D Tensor-Product B-Spline Space for dense grid evaluation
+    nu_dense = NU_DENSE
+    nv_dense = max(NV_DENSE, 4 * num_ffd_stations + 1) if num_ffd_stations > N_CP_V else NV_DENSE
     space_2d = lfs.BSplineSpace(
         num_parametric_dimensions=2,
         degree=(2, 3),
-        coefficients_shape=(N_CP_U, N_CP_V),
+        coefficients_shape=(n_cp_u, n_cp_v),
         knots=(knots_u, knots_v),
     )
-    u_dense = np.linspace(0.0, 1.0, NU_DENSE)
-    v_dense = np.linspace(0.0, 1.0, NV_DENSE)
+    u_dense = np.linspace(0.0, 1.0, nu_dense)
+    v_dense = np.linspace(0.0, 1.0, nv_dense)
     U_grid, V_grid = np.meshgrid(u_dense, v_dense, indexing='ij')
     dense_pts = np.column_stack([U_grid.flatten(), V_grid.flatten()])
-    B_dense = space_2d.compute_basis_matrix(dense_pts).toarray()  # Shape (NU_DENSE * NV_DENSE, 48)
+    B_dense = space_2d.compute_basis_matrix(dense_pts).toarray()
 
     # 4. Regional Aggregation Slices
     # Chordwise centers correspond to camber DV peak influences (Greville abscissae) + TE:
@@ -169,6 +173,10 @@ def build_stratford_topology(
         'num_ffd_stations': num_ffd_stations,
         'aggregate_chordwise': aggregate_chordwise,
         'num_constraints': num_constraints,
+        'n_cp_u': n_cp_u,
+        'n_cp_v': n_cp_v,
+        'nu_dense': nu_dense,
+        'nv_dense': nv_dense,
         'Mu_inv': Mu_inv,
         'Mv_inv_T': Mv_inv_T,
         'B_dense': B_dense,
@@ -285,13 +293,17 @@ def evaluate_stratford_separation(
     S_aug = csdl.concatenate([S_grid, zero_col], axis=1)
 
     # Tensor product solve: C = Mu_inv @ S_aug @ Mv_inv.T
+    n_cp_u = stratford_topology.get('n_cp_u', N_CP_U)
+    n_cp_v = stratford_topology.get('n_cp_v', N_CP_V)
+    nu_dense = stratford_topology.get('nu_dense', NU_DENSE)
+    nv_dense = stratford_topology.get('nv_dense', NV_DENSE)
     temp = csdl.matmat(Mu_inv_var, S_aug)
     C_surface = csdl.matmat(temp, Mv_inv_T_var)
-    C_flat = csdl.reshape(C_surface, (N_CP_U * N_CP_V,))
+    C_flat = csdl.reshape(C_surface, (n_cp_u * n_cp_v,))
 
-    # Evaluate on dense grid (NU_DENSE, NV_DENSE)
+    # Evaluate on dense grid (nu_dense, nv_dense)
     S_dense_flat = csdl.matvec(B_dense_var, C_flat)
-    S_dense_2d = csdl.reshape(S_dense_flat, (NU_DENSE, NV_DENSE))
+    S_dense_2d = csdl.reshape(S_dense_flat, (nu_dense, nv_dense))
     S_dense_2d.name = 'S_dense_2d'
 
     # Regional smooth-max aggregation:

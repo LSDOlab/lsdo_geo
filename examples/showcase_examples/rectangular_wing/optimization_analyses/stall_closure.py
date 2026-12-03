@@ -33,6 +33,7 @@ def build_stall_closure_topology(
     num_ffd_stations: int,
     scale_factor: float = 1.0,
     b_tip_ref: float | None = None,
+    y_drag_centers: np.ndarray | None = None,
 ) -> Dict[str, Any]:
     """Construct static topology and mapping matrices for stall closure.
 
@@ -98,6 +99,42 @@ def build_stall_closure_topology(
         if panel_idx < num_right_panels:
             M_scatter_right[panel_idx, col_i] = 1.0
 
+    # Static mapping from refined drag strips (default 100) to mesh stations
+    # Ensures local t/c and area are interpolated consistently onto station_span_y.
+    if y_drag_centers is None:
+        n_drag = 100
+        b_tip_drag = float(b_tip_ref) if b_tip_ref is not None else float(np.max(station_span_y))
+        eta_drag = np.sin(0.5 * np.pi * np.linspace(0.0, 1.0, n_drag + 1))
+        y_drag_span = eta_drag * b_tip_drag
+        y_drag_centers_arr = 0.5 * (y_drag_span[:-1] + y_drag_span[1:])
+    else:
+        y_drag_centers_arr = np.asarray(y_drag_centers, dtype=float)
+        n_drag = len(y_drag_centers_arr)
+
+    M_drag_to_mesh = np.zeros((num_mesh_stations, n_drag))
+    M_area_drag_to_mesh = np.zeros((num_mesh_stations, n_drag))
+    for i, ym in enumerate(station_span_y):
+        if ym <= y_drag_centers_arr[0]:
+            M_drag_to_mesh[i, 0] = 1.0
+        elif ym >= y_drag_centers_arr[-1]:
+            M_drag_to_mesh[i, -1] = 1.0
+        else:
+            k = int(np.searchsorted(y_drag_centers_arr, ym) - 1)
+            t = (ym - y_drag_centers_arr[k]) / (y_drag_centers_arr[k + 1] - y_drag_centers_arr[k])
+            M_drag_to_mesh[i, k] = 1.0 - t
+            M_drag_to_mesh[i, k + 1] = t
+
+    for k, yd in enumerate(y_drag_centers_arr):
+        if yd <= station_span_y[0]:
+            M_area_drag_to_mesh[0, k] = 1.0
+        elif yd >= station_span_y[-1]:
+            M_area_drag_to_mesh[-1, k] = 1.0
+        else:
+            i = int(np.searchsorted(station_span_y, yd) - 1)
+            t = (yd - station_span_y[i]) / (station_span_y[i + 1] - station_span_y[i])
+            M_area_drag_to_mesh[i, k] = 1.0 - t
+            M_area_drag_to_mesh[i + 1, k] = t
+
     return {
         'stratford_topology': stratford_topo,
         'num_mesh_stations': num_mesh_stations,
@@ -105,6 +142,8 @@ def build_stall_closure_topology(
         'total_quads': total_quads,
         'M_wake': M_wake,
         'M_scatter_right': M_scatter_right,
+        'M_drag_to_mesh': M_drag_to_mesh,
+        'M_area_drag_to_mesh': M_area_drag_to_mesh,
         'station_span_y': station_span_y,
     }
 
@@ -384,10 +423,31 @@ def evaluate_stall_closure(
     # cd_sep = K_SEP_BASE * (tc / 0.12) * (1 - f)^2
     unattached = 1.0 - f_attached  # Shape (num_mesh_stations,)
     if strip_tc is not None and strip_areas is not None:
-        # Scale by local thickness ratio if available
-        tc_factor = strip_tc[:num_mesh_stations] / TC_REF
+        # Interpolate drag-strip t/c and redistribute strip areas consistently onto station_span_y
+        n_drag_in = int(strip_tc.shape[0])
+        M_tc_map = stall_topology.get('M_drag_to_mesh')
+        M_area_map = stall_topology.get('M_area_drag_to_mesh')
+        if M_tc_map is not None and M_tc_map.shape[1] == n_drag_in:
+            mesh_tc = csdl.matvec(csdl.Variable(value=M_tc_map), strip_tc)
+            mesh_areas = csdl.matvec(csdl.Variable(value=M_area_map), strip_areas)
+        else:
+            # Fallback linear interpolation if drag-strip count differs from topology default
+            y_d_fb = np.linspace(0.0, float(np.max(station_span_y)), n_drag_in)
+            M_fb = np.zeros((num_mesh_stations, n_drag_in))
+            M_a_fb = np.zeros((num_mesh_stations, n_drag_in))
+            for i, ym in enumerate(station_span_y):
+                k = int(np.clip(np.searchsorted(y_d_fb, ym) - 1, 0, n_drag_in - 2))
+                t = np.clip((ym - y_d_fb[k]) / (y_d_fb[k + 1] - y_d_fb[k] + 1e-12), 0.0, 1.0)
+                M_fb[i, k], M_fb[i, k + 1] = 1.0 - t, t
+            for k, yd in enumerate(y_d_fb):
+                i = int(np.clip(np.searchsorted(station_span_y, yd) - 1, 0, num_mesh_stations - 2))
+                t = np.clip((yd - station_span_y[i]) / (station_span_y[i + 1] - station_span_y[i] + 1e-12), 0.0, 1.0)
+                M_a_fb[i, k], M_a_fb[i + 1, k] = 1.0 - t, t
+            mesh_tc = csdl.matvec(csdl.Variable(value=M_fb), strip_tc)
+            mesh_areas = csdl.matvec(csdl.Variable(value=M_a_fb), strip_areas)
+        tc_factor = mesh_tc / TC_REF
         cd_sep_st = K_SEP_BASE * tc_factor * (unattached ** 2)
-        D_separation = 2.0 * q_inf * csdl.sum(cd_sep_st * strip_areas[:num_mesh_stations])
+        D_separation = q_inf * csdl.sum(cd_sep_st * mesh_areas)
     else:
         # Uniform reference thickness fallback
         cd_sep_st = K_SEP_BASE * (unattached ** 2)

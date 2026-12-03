@@ -4,6 +4,12 @@ from dataclasses import dataclass
 from typing import Union, Literal
 import sys
 import os
+import multiprocessing
+if sys.platform.startswith('linux'):
+    try:
+        multiprocessing.set_start_method('fork', force=True)
+    except RuntimeError:
+        pass
 os.environ.setdefault('JAX_PLATFORMS', 'cpu')
 SHOWCASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if SHOWCASE_DIR not in sys.path:
@@ -417,8 +423,8 @@ if not os.path.exists(mesh_full_path):
         from optimization_analyses.generate_parametric_chord_mesh import generate_arbitrary_mesh
         generate_arbitrary_mesh(base_mesh_file, mesh_full_path, num_spanwise_sections, num_chordwise_panels)
 
-# Geometric CAD control points are kept equivalent across resolutions (15 spanwise)
-num_spanwise_cp_target = 25
+# Geometric CAD control points scale with spanwise DV count (25 per half-wing for <=8 DVs)
+num_spanwise_cp_target = int(os.environ.get('BWB_NUM_SPANWISE_CAD_CP', max(25, 3 * num_stations)))
 
 geometry = import_geometry(
     geometry_directory + file_name + ".stp",
@@ -503,8 +509,12 @@ quarter_chord_center = geometry.project(np.array([0.25 * scale_factor, 0.0, 0.0]
 elevator_hinge = geometry.project(np.array([0.80 * scale_factor, 0.0, 0.0]))
 
 # Construct a Free Form Deformation (FFD) block around the geometry
-# 5 chordwise control points when camber or thickness shape is active (excluding LE & TE gives 3 interior points)
-num_ffd_coefficients_chordwise = 5 if (include_camber or include_thickness_shape) else 2
+# 5 chordwise control points by default when camber or thickness shape is active (excluding LE & TE gives 3 interior points)
+default_ffd_chordwise = 5 if (include_camber or include_thickness_shape) else 2
+num_ffd_coefficients_chordwise = int(os.environ.get('BWB_NUM_FFD_CHORDWISE', default_ffd_chordwise))
+if num_ffd_coefficients_chordwise < 2:
+    raise ValueError(f"BWB_NUM_FFD_CHORDWISE must be >= 2, got {num_ffd_coefficients_chordwise}")
+num_camber_rows = max(0, num_ffd_coefficients_chordwise - 2)
 ffd_degree_chordwise = 2 if (include_camber or include_thickness_shape) else 1
 # num_ffd_sections is dynamically set by resolution ('fast': 9, 'full': 15)
 ffd_block = construct_ffd_block_around_entities(
@@ -549,7 +559,7 @@ for y_val in chord_station_y:
     half_chord_projections.append(geometry.project(np.array([0.50 * scale_factor, y_val, 0.0])))
 
 # High-resolution half-chord sweep evaluation projections to strictly enforce sweep >= 0 across span
-num_sweep_eval_stations = 25
+num_sweep_eval_stations = int(os.environ.get('BWB_NUM_SWEEP_EVAL', 25))
 sweep_eval_y = np.linspace(0.0, 5.0 * scale_factor, num_sweep_eval_stations)
 quarter_chord_sweep_projections = []
 half_chord_sweep_projections = []
@@ -589,7 +599,9 @@ projected_area_le = geometry.project(area_le_physical, plot=False)
 projected_area_te = geometry.project(area_te_physical, plot=False)
 
 # Project line of beam nodes along the span at 25% chord for right half-span (y >= 0)
-num_beam_nodes = 15
+num_beam_nodes = int(os.environ.get('BWB_NUM_BEAM_NODES', 15))
+if num_beam_nodes < 5:
+    raise ValueError(f"BWB_NUM_BEAM_NODES must be >= 5, got {num_beam_nodes}")
 y_beam_span = np.linspace(0.0, 4.99 * scale_factor, num_beam_nodes)
 beam_line_physical = np.zeros((num_beam_nodes, 3))
 beam_line_physical[:, 0] = 0.25 * scale_factor  # 25% chord elastic axis
@@ -653,8 +665,10 @@ if 'actuators' in active_subsystems:
     projected_act_u75 = geometry.project(act_u75_seed, direction=np.array([0, 0, -1]), plot=False)
     projected_act_l75 = geometry.project(act_l75_seed, direction=np.array([0, 0, 1]), plot=False)
 
-# Project 101 points along leading and trailing edges for 100-strip refined drag & local Cl
-num_drag_strips = 100
+# Project points along leading and trailing edges for refined drag & local Cl strips
+num_drag_strips = int(os.environ.get('BWB_NUM_DRAG_STRIPS', 100))
+if num_drag_strips < 10:
+    raise ValueError(f"BWB_NUM_DRAG_STRIPS must be >= 10, got {num_drag_strips}")
 num_drag_nodes = num_drag_strips + 1
 b_tip_ref = 4.99 * scale_factor
 eta_drag = np.sin(0.5 * np.pi * np.linspace(0.0, 1.0, num_drag_nodes))
@@ -806,6 +820,7 @@ if stall_model == 'stratford_closure':
         num_ffd_stations=num_stations,
         scale_factor=1.0,
         b_tip_ref=b_tip_ref,
+        y_drag_centers=y_drag_centers_init,
     )
 
 # Filter panels for right half of wing (y > 0)
@@ -860,7 +875,7 @@ eta_strips = y_strip_centers / b_tip_initial
 # Invariant polar angle theta in [pi/2, pi] corresponding to spanwise coordinate y in [0, b_tip]
 theta_strips = np.pi - np.arccos(eta_strips)
 
-num_fourier_terms = 16 if num_stations >= 8 else 8
+num_fourier_terms = max(16, 2 * num_stations) if num_stations >= 8 else 8
 # Odd harmonics n = 1, 3, 5, ..., 15
 n_fourier_odd = np.arange(1, 2 * num_fourier_terms, 2)
 K_fourier = np.sin(np.outer(n_fourier_odd, theta_strips)) / np.sin(theta_strips)
@@ -911,21 +926,21 @@ wave_panel_mapping = build_panel_strip_wave_mapping(
 )
 
 # Compute B-spline spaces and matrices for drag strip lift coefficient fitting
-# Exact 101-CP cubic B-spline fit with root symmetry S'(0)=0 for the 100 drag strip collocation points
+# Exact (num_drag_strips + 1)-CP cubic B-spline fit with root symmetry S'(0)=0 for the drag strip collocation points
 tau_drag_init = y_drag_centers_init / b_tip_ref
 tau_drag_colloc = np.concatenate([[0.0], tau_drag_init])
-int_knots_cl_101 = [np.mean(tau_drag_colloc[j:j+3]) for j in range(1, 98)]
+int_knots_cl_101 = [np.mean(tau_drag_colloc[j:j+3]) for j in range(1, num_drag_strips - 2)]
 knots_cl_101 = np.concatenate([[0.0, 0.0, 0.0, 0.0], int_knots_cl_101, [1.0, 1.0, 1.0, 1.0]])
 
 cl_ss_fit_space = lfs.BSplineSpace(
     num_parametric_dimensions=1,
     degree=3,
-    coefficients_shape=(101,),
+    coefficients_shape=(num_drag_nodes,),
     knots=(knots_cl_101,),
 )
 
 B100_cl_matrix = cl_ss_fit_space.compute_basis_matrix(tau_drag_init.reshape((-1, 1))).toarray()
-d_root_cl_row = np.zeros((1, 101))
+d_root_cl_row = np.zeros((1, num_drag_nodes))
 d_root_cl_row[0, 0] = -1.0
 d_root_cl_row[0, 1] = 1.0
 
@@ -1056,7 +1071,7 @@ camber_upper = camber_max_percent
 camber_scaler = 1.0  # Scales DVs with unit scaler (larger scalars dampen aggressive optimizer camber updates)
 # camber_scaler = 1/2  # Scales DVs with unit scaler (dampens aggressive optimizer camber updates)
 
-num_chordwise_thick_dvs = 5 if include_te_thickness else 4
+num_chordwise_thick_dvs = num_ffd_coefficients_chordwise if include_te_thickness else (num_ffd_coefficients_chordwise - 1)
 thick_shape_lower = np.full((num_chordwise_thick_dvs, num_chord_stations), -50.0)  # Max -50% thickness reduction
 thick_shape_lower[0, :] = -10.0  # LE cannot have negative thickness change
 if include_te_thickness:
@@ -1084,8 +1099,8 @@ t_max_gauge = t_max_base * scale_factor
 t_nominal = t_nom_base * scale_factor
 thick_scaler = 1.0 / t_nominal
 
-def _interp_spanwise(prior_arr, target_n):
-    """Interpolate a 1D or 2D array along the spanwise direction (eta in [0, 1])."""
+def _interp_spanwise(prior_arr, target_n, target_rows=None):
+    """Interpolate a 1D or 2D array along spanwise direction (eta in [0, 1]) and optionally chordwise rows."""
     prior_arr = np.asarray(prior_arr)
     if prior_arr.ndim == 1:
         if len(prior_arr) == target_n:
@@ -1094,13 +1109,21 @@ def _interp_spanwise(prior_arr, target_n):
         eta_t = np.linspace(0.0, 1.0, target_n)
         return np.interp(eta_t, eta_p, prior_arr)
     elif prior_arr.ndim == 2:
-        if prior_arr.shape[1] == target_n:
-            return prior_arr
-        eta_p = np.linspace(0.0, 1.0, prior_arr.shape[1])
-        eta_t = np.linspace(0.0, 1.0, target_n)
-        out = np.zeros((prior_arr.shape[0], target_n))
-        for row in range(prior_arr.shape[0]):
-            out[row, :] = np.interp(eta_t, eta_p, prior_arr[row, :])
+        out = prior_arr
+        if out.shape[1] != target_n:
+            eta_p = np.linspace(0.0, 1.0, out.shape[1])
+            eta_t = np.linspace(0.0, 1.0, target_n)
+            span_out = np.zeros((out.shape[0], target_n))
+            for row in range(out.shape[0]):
+                span_out[row, :] = np.interp(eta_t, eta_p, out[row, :])
+            out = span_out
+        if target_rows is not None and out.shape[0] != target_rows:
+            xi_p = np.linspace(0.0, 1.0, out.shape[0])
+            xi_t = np.linspace(0.0, 1.0, target_rows)
+            row_out = np.zeros((target_rows, out.shape[1]))
+            for col in range(out.shape[1]):
+                row_out[:, col] = np.interp(xi_t, xi_p, out[:, col])
+            out = row_out
         return out
     return prior_arr
 
@@ -1180,7 +1203,7 @@ if geometry_parameterization_formulation == 'implicit':
     if include_elevator:
         design_variables['elevator_angle'] = DVInfo(variable=elevator_angle, lower=-25.0*np.pi/180, upper=25.0*np.pi/180, scaler=1.e1)
     if include_camber:
-        camber_dvs = csdl.Variable(shape=(3, num_chord_stations), value=np.zeros((3, num_chord_stations)))
+        camber_dvs = csdl.Variable(shape=(num_camber_rows, num_chord_stations), value=np.zeros((num_camber_rows, num_chord_stations)))
         design_variables['camber_dvs'] = DVInfo(variable=camber_dvs, lower=camber_lower, upper=camber_upper, scaler=camber_scaler)
     if include_thickness_shape:
         thickness_shape_dvs = csdl.Variable(
@@ -1278,12 +1301,12 @@ if geometry_parameterization_formulation == 'implicit':
                 )
             if include_camber and 'dv_opt_camber_dvs' in prior_data:
                 camber_dvs.value = np.clip(
-                    _interp_spanwise(prior_data['dv_opt_camber_dvs'], num_chord_stations),
+                    _interp_spanwise(prior_data['dv_opt_camber_dvs'], num_chord_stations, target_rows=num_camber_rows),
                     camber_lower, camber_upper,
                 )
             if include_thickness_shape and 'dv_opt_thickness_shape_dvs' in prior_data:
                 thickness_shape_dvs.value = np.clip(
-                    _interp_spanwise(prior_data['dv_opt_thickness_shape_dvs'], num_chord_stations),
+                    _interp_spanwise(prior_data['dv_opt_thickness_shape_dvs'], num_chord_stations, target_rows=num_chordwise_thick_dvs),
                     thick_shape_lower, thick_shape_upper,
                 )
             if 'dv_opt_pitch' in prior_data:
@@ -1436,7 +1459,7 @@ elif geometry_parameterization_formulation == 'explicit':
     if include_elevator:
         design_variables['elevator_angle'] = DVInfo(variable=elevator_angle, lower=-25.0*np.pi/180, upper=25.0*np.pi/180, scaler=1.e1)
     if include_camber:
-        camber_dvs = csdl.Variable(shape=(3, num_chord_stations), value=np.zeros((3, num_chord_stations)))
+        camber_dvs = csdl.Variable(shape=(num_camber_rows, num_chord_stations), value=np.zeros((num_camber_rows, num_chord_stations)))
         design_variables['camber_dvs'] = DVInfo(variable=camber_dvs, lower=camber_lower, upper=camber_upper, scaler=camber_scaler)
     if include_thickness_shape:
         thickness_shape_dvs = csdl.Variable(
@@ -1491,12 +1514,12 @@ elif geometry_parameterization_formulation == 'explicit':
                     )
                 if include_camber and 'dv_opt_camber_dvs' in prior_data:
                     camber_dvs.value = np.clip(
-                        _interp_spanwise(prior_data['dv_opt_camber_dvs'], num_chord_stations),
+                        _interp_spanwise(prior_data['dv_opt_camber_dvs'], num_chord_stations, target_rows=num_camber_rows),
                         camber_lower, camber_upper,
                     )
                 if include_thickness_shape and 'dv_opt_thickness_shape_dvs' in prior_data:
                     thickness_shape_dvs.value = np.clip(
-                        _interp_spanwise(prior_data['dv_opt_thickness_shape_dvs'], num_chord_stations),
+                        _interp_spanwise(prior_data['dv_opt_thickness_shape_dvs'], num_chord_stations, target_rows=num_chordwise_thick_dvs),
                         thick_shape_lower, thick_shape_upper,
                     )
             if 'dv_opt_span_stretch_dv' in prior_data:
@@ -1557,20 +1580,21 @@ if include_camber or include_thickness_shape:
     # Section chord calculated from difference in x coordinate between leading and trailing FFD control points
     section_chords = ffd_coefficients[-1, :, 0, 0] - ffd_coefficients[0, :, 0, 0]
 
-    if include_camber:
+    if include_camber and num_camber_rows > 0:
         full_span_camber_list = []
-        for c in range(3):
+        for c in range(num_camber_rows):
             row = csdl.concatenate(
                 [camber_dvs[c, i] for i in range(num_chord_stations - 1, 0, -1)] +
                 [camber_dvs[c, i] for i in range(num_chord_stations)]
             )
             full_span_camber_list.append(csdl.reshape(row, (1, num_ffd_sections)))
-        full_span_camber = csdl.concatenate(full_span_camber_list, axis=0)  # shape (3, num_ffd_sections)
+        full_span_camber = csdl.concatenate(full_span_camber_list, axis=0)  # shape (num_camber_rows, num_ffd_sections)
 
         # Convert chord percentage to physical vertical displacement for each section
-        camber_displacement = (full_span_camber / 100.0) * csdl.expand(section_chords, (3, num_ffd_sections), 'j->ij')
-        camber_delta = csdl.expand(camber_displacement, (3, num_ffd_sections, 2), 'ij->ijk')
-        ffd_coefficients = ffd_coefficients.set(csdl.slice[1:4, :, :, 2], ffd_coefficients[1:4, :, :, 2] + camber_delta)
+        camber_displacement = (full_span_camber / 100.0) * csdl.expand(section_chords, (num_camber_rows, num_ffd_sections), 'j->ij')
+        camber_delta = csdl.expand(camber_displacement, (num_camber_rows, num_ffd_sections, 2), 'ij->ijk')
+        camber_end = num_ffd_coefficients_chordwise - 1
+        ffd_coefficients = ffd_coefficients.set(csdl.slice[1:camber_end, :, :, 2], ffd_coefficients[1:camber_end, :, :, 2] + camber_delta)
 
     if include_thickness_shape:
         full_span_thick_list = []
@@ -1583,7 +1607,7 @@ if include_camber or include_thickness_shape:
         full_span_thick = csdl.concatenate(full_span_thick_list, axis=0)  # shape (num_chordwise_thick_dvs, num_ffd_sections)
 
         # Convert thickness percentage to physical vertical displacement for each section (half-thickness delta)
-        row_end = 5 if include_te_thickness else 4
+        row_end = num_ffd_coefficients_chordwise if include_te_thickness else (num_ffd_coefficients_chordwise - 1)
         section_thicknesses = ffd_coefficients[0:row_end, :, 1, 2] - ffd_coefficients[0:row_end, :, 0, 2]
         thick_displacement = (full_span_thick / 100.0) * section_thicknesses
         half_dt = 0.5 * thick_displacement
@@ -2998,38 +3022,38 @@ if include_neg1g_sizing:
     beam_stress_neg1g = frame_neg1g.compute_stress()['wing_spar_neg1g'] # shape (num_beam_elements, 5)
     elem_max_stress_neg1g = csdl.maximum(beam_stress_neg1g, axes=(1,), rho=1.0) # shape (num_beam_elements,)
 
-# Fit B-spline stress functions: exact 15-CP cubic B-spline with root symmetry S'(0)=0 for both fast and full resolutions
+# Fit B-spline stress functions: exact num_beam_nodes-CP cubic B-spline with root symmetry S'(0)=0
 tau_colloc = np.concatenate([[0.0], y_norm_elem.flatten()])
-int_knots = [np.mean(tau_colloc[j:j+3]) for j in range(1, 12)]
+int_knots = [np.mean(tau_colloc[j:j+3]) for j in range(1, num_beam_nodes - 3)]
 knots_stress_15 = np.concatenate([[0.0, 0.0, 0.0, 0.0], int_knots, [1.0, 1.0, 1.0, 1.0]])
 
 stress_space = lfs.BSplineSpace(
     num_parametric_dimensions=1,
     degree=3,
-    coefficients_shape=(15,),
+    coefficients_shape=(num_beam_nodes,),
     knots=(knots_stress_15,),
 )
 
 B14_matrix = stress_space.compute_basis_matrix(y_norm_elem).toarray()
 # Root symmetry condition: S'(0) = 0 <=> c_1 - c_0 = 0 (since clamped cubic has S'(0) = 3/t_4 * (c_1 - c_0))
-d_root_row = np.zeros((1, 15))
+d_root_row = np.zeros((1, num_beam_nodes))
 d_root_row[0, 0] = -1.0
 d_root_row[0, 1] = 1.0
 
 M_stress_sys = np.vstack([B14_matrix, d_root_row])
 M_stress_inv = np.linalg.inv(M_stress_sys)
 
-# Solve for 15 B-spline coefficients via exact linear system solve in CSDL (3.0g)
+# Solve for num_beam_nodes B-spline coefficients via exact linear system solve in CSDL (3.0g)
 stress_rhs = csdl.concatenate([elem_max_stress, csdl.Variable(value=np.array([0.0]))])
 stress_coeffs_flat = csdl.matvec(csdl.Variable(value=M_stress_inv), stress_rhs)
-stress_coeffs = csdl.reshape(stress_coeffs_flat, (15, 1))
+stress_coeffs = csdl.reshape(stress_coeffs_flat, (num_beam_nodes, 1))
 stress_func = lfs.Function(space=stress_space, coefficients=stress_coeffs)
 
 if include_neg1g_sizing:
-    # Solve for 15 B-spline coefficients via exact linear system solve in CSDL (-1.0g)
+    # Solve for num_beam_nodes B-spline coefficients via exact linear system solve in CSDL (-1.0g)
     stress_rhs_neg1g = csdl.concatenate([elem_max_stress_neg1g, csdl.Variable(value=np.array([0.0]))])
     stress_coeffs_flat_neg1g = csdl.matvec(csdl.Variable(value=M_stress_inv), stress_rhs_neg1g)
-    stress_coeffs_neg1g = csdl.reshape(stress_coeffs_flat_neg1g, (15, 1))
+    stress_coeffs_neg1g = csdl.reshape(stress_coeffs_flat_neg1g, (num_beam_nodes, 1))
     stress_func_neg1g = lfs.Function(space=stress_space, coefficients=stress_coeffs_neg1g)
 
 # 1. Parametric locations corresponding to the peaks of the thickness control (Greville abscissae of thickness_space)
@@ -3249,7 +3273,7 @@ if viscous_drag_mode == 'ibl':
     # Reuses the exact precomputed matrix inverse M_cl_ss_inv and B-spline space cl_ss_fit_space
     H_rhs = csdl.concatenate([H_strip, csdl.Variable(value=np.array([0.0]))])
     H_coeffs_flat = csdl.matvec(csdl.Variable(value=M_cl_ss_inv), H_rhs)
-    H_coeffs = csdl.reshape(H_coeffs_flat, (101, 1))
+    H_coeffs = csdl.reshape(H_coeffs_flat, (num_drag_nodes, 1))
     H_func = lfs.Function(space=cl_ss_fit_space, coefficients=H_coeffs)
 
     # Evaluate at the dense spanwise evaluation points across the half-span (matching cl_ss architecture)
@@ -3669,7 +3693,7 @@ else:
 # with root symmetry S'(0)=0, matching the stress fitting/evaluation/aggregation architecture.
 cl_ss_rhs = csdl.concatenate([cl_local_elem_ss, csdl.Variable(value=np.array([0.0]))])
 cl_ss_coeffs_flat = csdl.matvec(csdl.Variable(value=M_cl_ss_inv), cl_ss_rhs)
-cl_ss_coeffs = csdl.reshape(cl_ss_coeffs_flat, (101, 1))
+cl_ss_coeffs = csdl.reshape(cl_ss_coeffs_flat, (num_drag_nodes, 1))
 cl_ss_func = lfs.Function(space=cl_ss_fit_space, coefficients=cl_ss_coeffs)
 
 # Evaluate at the dense spanwise evaluation points across the half-span
@@ -3706,7 +3730,7 @@ cl_ceiling_to_enforce = cl_ss_ceiling[-n_cl_enforce:]
 # in a fully-determined manner with root symmetry S'(0)=0, matching cl_ss architecture.
 mdd_rhs = csdl.concatenate([strip_M_dd_cruise, csdl.Variable(value=np.array([0.0]))])
 mdd_coeffs_flat = csdl.matvec(csdl.Variable(value=M_cl_ss_inv), mdd_rhs)
-mdd_coeffs = csdl.reshape(mdd_coeffs_flat, (101, 1))
+mdd_coeffs = csdl.reshape(mdd_coeffs_flat, (num_drag_nodes, 1))
 mdd_func = lfs.Function(space=cl_ss_fit_space, coefficients=mdd_coeffs)
 
 # Evaluate at the dense spanwise evaluation points across the half-span
