@@ -567,3 +567,157 @@ def test_maneuver_attachment_constraint(fast_mesh_data):
         assert not np.isnan(grad).any(), f"NaN in derivative of {of_v.name}"
         assert not np.isinf(grad).any(), f"Inf in derivative of {of_v.name}"
 
+
+def test_stall_closure_full_span_d_separation(fast_mesh_data):
+    """Verify D_separation maps across all 100 drag strips and avoids 2x area double-counting."""
+    pts = fast_mesh_data['points'] * 7.5
+    cells = fast_mesh_data['cells_dict']
+    te_edges = fast_mesh_data['te_edges']
+    topo = build_stall_closure_topology(
+        points=fast_mesh_data['points'],
+        cells_dict=cells,
+        te_edges=te_edges,
+        num_ffd_stations=5,
+        scale_factor=7.5,
+    )
+    quads = cells['quad']
+    total_quads = len(quads)
+    centers = pts[quads].mean(axis=1)
+    normals = np.zeros_like(centers)
+    normals[:, 2] = 1.0
+    areas = np.full(total_quads, 0.5)
+
+    cp_test = np.zeros(total_quads)
+    for st in range(topo['num_mesh_stations']):
+        u_idx = topo['stratford_topology']['ibl_topology']['upper_indices'][st]
+        # Uniform moderate adverse gradient at every spanwise station
+        cp_test[u_idx] = np.linspace(-1.3, 0.2, 20)
+
+    v_inf_val = 168.0
+    mach_val = 0.49
+    beta_val = np.sqrt(1.0 - mach_val**2)
+    v_mag_val = v_inf_val * np.sqrt(np.maximum(1.0 - cp_test * beta_val, 0.0))
+
+    num_te_edges = len(te_edges)
+    fake_corners = np.zeros((1, num_te_edges, 4, 3))
+    for i in range(num_te_edges):
+        fake_corners[0, i, 1, 1] = float(i)
+        fake_corners[0, i, 2, 1] = float(i + 1)
+
+    # Full-wing 100-strip area totaling 562.5 m^2 with uniform t/c = 0.12
+    strip_areas_val = np.full(100, 5.625)
+    strip_tc_val = np.full(100, 0.12)
+
+    rec = csdl.Recorder()
+    rec.start()
+    v_mag_v = csdl.Variable(value=v_mag_val)
+    res_strips = evaluate_stall_closure(
+        v_mag=v_mag_v,
+        panel_forces_inviscid_right=csdl.Variable(value=np.full((topo['num_right_panels'], 3), 100.0)),
+        l_inviscid=csdl.Variable(value=1e5),
+        m_inviscid=csdl.Variable(value=np.array([0.0, 0.0, 0.0])),
+        dynamic_panel_centers=csdl.Variable(value=centers),
+        panel_normals=csdl.Variable(value=normals),
+        panel_areas=csdl.Variable(value=areas),
+        mu_w_inviscid=csdl.Variable(value=np.full((1, num_te_edges), 10.0)),
+        wake_dict={'panel_corners': csdl.Variable(value=fake_corners)},
+        te_edges=te_edges,
+        v_inf=csdl.Variable(value=v_inf_val),
+        rho=csdl.Variable(value=1.225),
+        mach=csdl.Variable(value=mach_val),
+        q_inf=csdl.Variable(value=0.5 * 1.225 * v_inf_val**2),
+        cg_ref=csdl.Variable(value=np.array([3.75, 0.0, 0.0])),
+        strip_tc=csdl.Variable(value=strip_tc_val),
+        strip_areas=csdl.Variable(value=strip_areas_val),
+        stall_topology=topo,
+    )
+    f_att = res_strips['f_attached']
+    d_sep = res_strips['D_separation']
+    rec.stop()
+
+    sim = csdl.experimental.JaxSimulator(recorder=rec, additional_inputs=[v_mag_v], additional_outputs=[f_att, d_sep], gpu=False)
+    sim.run()
+    f_val = np.asarray(sim[f_att]).flatten()
+    d_sep_val = float(np.asarray(sim[d_sep]).item())
+
+    # Exact expectation: q * sum_i (0.18 * (1 - f_i)^2 * strip_area_i) over all 100 strips
+    q_val = 0.5 * 1.225 * v_inf_val**2
+    unatt_drag = topo['stratford_topology']['ibl_topology']['M_interp_ibl'] @ (1.0 - f_val)
+    d_sep_expected = q_val * np.sum(0.18 * (unatt_drag ** 2) * strip_areas_val)
+    assert d_sep_val == pytest.approx(d_sep_expected, rel=1e-5)
+
+
+def test_stall_closure_swept_separation_activation(fast_mesh_data):
+    """Verify cos_sweep_stations activates stall closure on high-sweep 3D attenuated Cp."""
+    pts = fast_mesh_data['points'] * 7.5
+    cells = fast_mesh_data['cells_dict']
+    te_edges = fast_mesh_data['te_edges']
+    topo = build_stall_closure_topology(
+        points=fast_mesh_data['points'],
+        cells_dict=cells,
+        te_edges=te_edges,
+        num_ffd_stations=5,
+        scale_factor=7.5,
+    )
+    quads = cells['quad']
+    total_quads = len(quads)
+    centers = pts[quads].mean(axis=1)
+    normals = np.zeros_like(centers)
+    normals[:, 2] = 1.0
+    areas = np.full(total_quads, 0.5)
+    n_st = topo['num_mesh_stations']
+
+    cos_60 = np.cos(np.radians(60.0))
+    cp_3d_60 = np.zeros(total_quads)
+    for st in range(n_st):
+        u_idx = topo['stratford_topology']['ibl_topology']['upper_indices'][st]
+        prof = np.full(20, 0.0)
+        prof[:6] = np.linspace(1.0, -1.4, 6) * (cos_60 ** 2)
+        prof[6:] = np.linspace(-1.4, 0.2, 14) * (cos_60 ** 2)
+        cp_3d_60[u_idx] = prof
+
+    v_inf_val = 230.0
+    mach_val = 0.72
+    beta_val = np.sqrt(1.0 - mach_val**2)
+    v_mag_val = v_inf_val * np.sqrt(np.maximum(1.0 - cp_3d_60 * beta_val, 0.0))
+
+    rec = csdl.Recorder()
+    rec.start()
+    cos_v = csdl.Variable(value=np.full((n_st,), cos_60))
+    res_swept = evaluate_stall_closure(
+        v_mag=csdl.Variable(value=v_mag_val),
+        panel_forces_inviscid_right=csdl.Variable(value=np.full((topo['num_right_panels'], 3), 100.0)),
+        l_inviscid=csdl.Variable(value=1e5),
+        m_inviscid=csdl.Variable(value=np.array([0.0, 0.0, 0.0])),
+        dynamic_panel_centers=csdl.Variable(value=centers),
+        panel_normals=csdl.Variable(value=normals),
+        panel_areas=csdl.Variable(value=areas),
+        mu_w_inviscid=csdl.Variable(value=np.full((1, len(te_edges)), 10.0)),
+        wake_dict={'panel_corners': csdl.Variable(value=np.zeros((1, len(te_edges), 4, 3)))},
+        te_edges=te_edges,
+        v_inf=csdl.Variable(value=v_inf_val),
+        rho=csdl.Variable(value=0.38),
+        mach=csdl.Variable(value=mach_val),
+        q_inf=csdl.Variable(value=0.5 * 0.38 * v_inf_val**2),
+        cg_ref=csdl.Variable(value=np.array([3.75, 0.0, 0.0])),
+        strip_tc=None,
+        strip_areas=None,
+        stall_topology=topo,
+        check_lower_surface=False,
+        evaluate_trefftz=False,
+        cos_sweep_stations=cos_v,
+    )
+    f_min_v = res_swept['f_attached_min']
+    rec.stop()
+    sim = csdl.experimental.JaxSimulator(recorder=rec, additional_inputs=[cos_v], additional_outputs=[f_min_v], gpu=False)
+    sim.run()
+    f_swept = float(np.asarray(sim[f_min_v]).item())
+    sim[cos_v] = np.ones((n_st,))
+    sim.run()
+    f_unswept_cp3d = float(np.asarray(sim[f_min_v]).item())
+    # Normal-plane sweep transformation activates stronger separation than raw 3D Cp
+    assert f_swept < 0.88
+    assert f_unswept_cp3d > 0.92
+    assert f_unswept_cp3d - f_swept > 0.05
+
+

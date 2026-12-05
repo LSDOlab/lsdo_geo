@@ -52,6 +52,7 @@ from physics_models.wave_drag import (
     build_panel_strip_wave_mapping,
     evaluate_wave_drag_karman_tsien_rh,
 )
+from physics_models.structural_box import BredtCSBox, compute_effective_box_height, compute_swept_box_width
 from physics_models.ar_area_bspline import BsplineTargetRegularization
 
 class CompatUnpickler(pickle.Unpickler):
@@ -92,6 +93,9 @@ elif geometry_parameterization_formulation in ('explicit', 'chord_span'):
 if geometry_parameterization_formulation not in ('implicit', 'explicit'):
     raise ValueError(f"Unknown geometry parameterization formulation '{geometry_parameterization_formulation}'. Must be 'implicit' or 'explicit'.")
 formulation = geometry_parameterization_formulation  # backward-compatibility alias
+
+# 1b. Optional geometric chord monotonicity constraint (disabled by default; rely on physics):
+enforce_chord_monotonicity: bool = os.environ.get('ENFORCE_CHORD_MONOTONICITY', '0').strip().lower() in ('1', 'true', 'yes')
 
 # 2. Analysis mesh and design variable discretization toggles:
 # -------------------------------------------------------------------------
@@ -159,8 +163,8 @@ geonic_method = os.environ.get('GEONIC_METHOD', os.environ.get('GEONIC_MESH', ge
 #   List of active subsystems to package inside the airframe.
 #   Options: any subset of ['nlg', 'mlg', 'actuators', 'apu']
 #   Legacy string modes ('none', 'landing_gear', 'full') are also supported.
-# active_subsystems: list[str] = ['nlg', 'mlg', 'actuators', 'apu']
-active_subsystems: list[str] = []
+active_subsystems: list[str] = ['nlg', 'mlg', 'actuators', 'apu']
+# active_subsystems: list[str] = []
 if 'GEONIC_SUBSYSTEMS' in os.environ:
     active_subsystems = [s.strip().lower() for s in os.environ['GEONIC_SUBSYSTEMS'].replace(',', ' ').split() if s.strip()]
 elif 'GEONIC_SUBSYSTEM_MODE' in os.environ:
@@ -232,6 +236,10 @@ enforce_maneuver_attachment_constraint: bool = False
 if 'ENFORCE_MANEUVER_ATTACHMENT_CONSTRAINT' in os.environ:
     enforce_maneuver_attachment_constraint = os.environ.get('ENFORCE_MANEUVER_ATTACHMENT_CONSTRAINT', '1').strip() == '1'
 
+# Optional infinite-yawed normal-plane scaling (Cp / cos^2 Lambda) in turbulent Stratford separation:
+# disabled by default so Stratford and bwb_viscous_ibl evaluate consistently on 3D streamwise panel Cp.
+use_swept_stratford: bool = os.environ.get('USE_SWEPT_STRATFORD', '0').strip().lower() in ('1', 'true', 'yes')
+
 f_attached_ss_min: float = float(os.environ.get('F_ATTACHED_SS_MIN', '0.85'))
 maneuver_attachment_eta_min: float = float(os.environ.get('MANEUVER_ATTACHMENT_ETA_MIN', '0.50'))
 
@@ -294,6 +302,7 @@ if stall_model == 'stratford_closure':
 from optimization_analyses.bwb_viscous_ibl import (
     build_ibl_mesh_topology,
     evaluate_bwb_viscous_ibl,
+    sp_floor,
 )
 from optimization_analyses.stratford_separation import (
     build_stratford_topology,
@@ -604,7 +613,7 @@ if num_beam_nodes < 5:
     raise ValueError(f"BWB_NUM_BEAM_NODES must be >= 5, got {num_beam_nodes}")
 y_beam_span = np.linspace(0.0, 4.99 * scale_factor, num_beam_nodes)
 beam_line_physical = np.zeros((num_beam_nodes, 3))
-beam_line_physical[:, 0] = 0.25 * scale_factor  # 25% chord elastic axis
+beam_line_physical[:, 0] = 0.375 * scale_factor  # 37.5% chord wingbox centroid [0.15, 0.60]
 beam_line_physical[:, 1] = y_beam_span
 beam_line_physical[:, 2] = 0.0
 
@@ -925,6 +934,31 @@ wave_panel_mapping = build_panel_strip_wave_mapping(
     b_tip=b_tip_ref,
 )
 
+def _build_linear_span_interp_matrix(src_y: np.ndarray, dst_y: np.ndarray) -> np.ndarray:
+    """Build piecewise-linear monotonic span interpolation matrix from src_y to dst_y."""
+    mat = np.zeros((len(dst_y), len(src_y)))
+    for i, yv in enumerate(dst_y):
+        if yv <= src_y[0]:
+            mat[i, 0] = 1.0
+        elif yv >= src_y[-1]:
+            mat[i, -1] = 1.0
+        else:
+            k_s = int(np.searchsorted(src_y, yv) - 1)
+            t_s = (yv - src_y[k_s]) / (src_y[k_s + 1] - src_y[k_s])
+            mat[i, k_s] = 1.0 - t_s
+            mat[i, k_s + 1] = t_s
+    return mat
+
+
+# Static symmetric mapping from the 100 drag strips to ALL panels (both wings) for swept Prandtl-Glauert
+abs_y_all_panels = np.abs(panel_centers[:, 1])
+M_drag_to_all_panels = _build_linear_span_interp_matrix(y_drag_centers_init, abs_y_all_panels)
+
+# Static mapping from the 100 drag strips to IBL/Stratford mesh stations (right half-wing)
+M_drag_to_stations = _build_linear_span_interp_matrix(
+    y_drag_centers_init, ibl_topology['station_span_y']
+)
+
 # Compute B-spline spaces and matrices for drag strip lift coefficient fitting
 # Exact (num_drag_strips + 1)-CP cubic B-spline fit with root symmetry S'(0)=0 for the drag strip collocation points
 tau_drag_init = y_drag_centers_init / b_tip_ref
@@ -1030,9 +1064,6 @@ if geonic_payload_mode in {'oversized', 'both'}:
 if geonic_payload_mode in {'pallets', 'both'}:
     # Pallet stack volume-weighted CG DV
     pallet_stack_center_x = csdl.Variable(value=0.5 * scale_factor, name='pallet_stack_center_x')
-if use_geonic:
-    # Misc weight CG location as fraction of root chord (bounded equivalently to payload_cg: 0.05 to 0.95)
-    misc_cg = csdl.Variable(value=0.25, name='misc_cg')
 if use_geonic_subsystems:
     # Subsystem position DVs (initialized collision-free relative to payload & pallets)
     sf_ratio_init = float(scale_factor) / 7.5
@@ -1068,8 +1099,7 @@ twist_upper[0] = 0.0
 camber_max_percent = 6.0  # 6.0% chord max camber displacement
 camber_lower = -camber_max_percent
 camber_upper = camber_max_percent
-camber_scaler = 1.0  # Scales DVs with unit scaler (larger scalars dampen aggressive optimizer camber updates)
-# camber_scaler = 1/2  # Scales DVs with unit scaler (dampens aggressive optimizer camber updates)
+camber_scaler = 1.0 / float(camber_max_percent)  # Normalizes [-camber_max_percent, +camber_max_percent] to O(1)
 
 num_chordwise_thick_dvs = num_ffd_coefficients_chordwise if include_te_thickness else (num_ffd_coefficients_chordwise - 1)
 thick_shape_lower = np.full((num_chordwise_thick_dvs, num_chord_stations), -50.0)  # Max -50% thickness reduction
@@ -1081,8 +1111,7 @@ thick_shape_upper = np.full((num_chordwise_thick_dvs, num_chord_stations), 50.0)
 if include_te_thickness:
     thick_shape_upper[-1, :] = 10.0  # Max blunt TE
 
-thick_shape_scaler = 1.0 / 10.0  # Scales [-50.0, 50.0] with 1/10 scaler (larger scalars dampen aggressive thickness updates)
-# thick_shape_scaler = 1.0 / 20.0  # Scales [-50.0, 50.0] with 1/10 scaler (dampens aggressive thickness updates)
+thick_shape_scaler = 1.0 / 50.0  # Normalizes [-50.0, 50.0] to [-1.0, 1.0] for balanced BFGS conditioning
 
 # Base structural gauge values defined at scale_factor = 1.0, scaled dynamically by scale_factor:
 # At scale_factor = 7.5 (full-scale BWB), this yields:
@@ -1092,12 +1121,13 @@ thick_shape_scaler = 1.0 / 10.0  # Scales [-50.0, 50.0] with 1/10 scaler (larger
 #   thick_scaler = 50.0  (1.0 / t_nominal)
 t_min_base = 0.0010 / 7.5
 t_max_base = 0.5000 / 7.5
-t_nom_base = 0.0500 / 7.5
+t_nom_base = 0.0200 / 7.5
 
 t_min_gauge = t_min_base * scale_factor
 t_max_gauge = t_max_base * scale_factor
 t_nominal = t_nom_base * scale_factor
 thick_scaler = 1.0 / t_nominal
+tweb_scaler = 0.5 * thick_scaler  # Webs carry shear; balances ||J_col|| against bending-dominated caps
 
 def _interp_spanwise(prior_arr, target_n, target_rows=None):
     """Interpolate a 1D or 2D array along spanwise direction (eta in [0, 1]) and optionally chordwise rows."""
@@ -1155,18 +1185,16 @@ if geometry_parameterization_formulation == 'implicit':
         design_variables['payload_cg'] = DVInfo(
             variable=payload_cg, lower=0.05, upper=0.95, scaler=1.e1
         )
+    payload_pos_scaler = 7.5 / float(scale_factor)
     if geonic_payload_mode in {'oversized', 'both'}:
         design_variables['payload_center_x'] = DVInfo(
-            variable=payload_center_x, lower=0.0, upper=10.0, scaler=1.0 / scale_factor
+            variable=payload_center_x, lower=0.0, upper=10.0, scaler=payload_pos_scaler
         )
     if geonic_payload_mode in {'pallets', 'both'}:
         design_variables['pallet_stack_center_x'] = DVInfo(
-            variable=pallet_stack_center_x, lower=0.0, upper=10.0, scaler=1.0 / scale_factor
+            variable=pallet_stack_center_x, lower=0.0, upper=10.0, scaler=payload_pos_scaler
         )
     if use_geonic:
-        design_variables['misc_cg'] = DVInfo(
-            variable=misc_cg, lower=0.05, upper=0.95, scaler=1.e1
-        )
         planform_area_target = csdl.Variable(value=10.0 * scale_factor**2, name='planform_area_target')
         area_lower = 5.0 * scale_factor**2   # 56.25 m^2 (vs 562.5 m^2 baseline)
         area_upper = 20.0 * scale_factor**2  # 1687.5 m^2
@@ -1178,28 +1206,28 @@ if geometry_parameterization_formulation == 'implicit':
         sf_ratio_dv = float(scale_factor) / 7.5
         if 'nlg' in active_subsystems:
             design_variables['nlg_center_x'] = DVInfo(
-                variable=nlg_center_x, lower=-10.0 * sf_ratio_dv, upper=5.0 * sf_ratio_dv, scaler=1.0 / scale_factor
+                variable=nlg_center_x, lower=-10.0 * sf_ratio_dv, upper=5.0 * sf_ratio_dv, scaler=payload_pos_scaler
             )
         if 'mlg' in active_subsystems:
             # Longitudinal translation (x): gives optimizer freedom for OML shaping & tip-back feasibility
             design_variables['mlg_center_x'] = DVInfo(
-                variable=mlg_center_x, lower=0.0, upper=15.0 * sf_ratio_dv, scaler=1.0 / scale_factor
+                variable=mlg_center_x, lower=0.0, upper=15.0 * sf_ratio_dv, scaler=payload_pos_scaler
             )
             # Lateral translation (y): realistic spacing [5.0, 6.0] m (clears pallets at 4.3 m; in-line with APU column)
             design_variables['mlg_center_y'] = DVInfo(
-                variable=mlg_center_y, lower=5.0 * sf_ratio_dv, upper=6.0 * sf_ratio_dv, scaler=1.0 / scale_factor
+                variable=mlg_center_y, lower=5.0 * sf_ratio_dv, upper=6.0 * sf_ratio_dv, scaler=payload_pos_scaler
             )
         if 'apu' in active_subsystems:
             # Longitudinal translation (x): gives optimizer freedom for OML shaping
             design_variables['apu_center_x'] = DVInfo(
-                variable=apu_center_x, lower=0.0, upper=18.0 * sf_ratio_dv, scaler=1.0 / scale_factor
+                variable=apu_center_x, lower=0.0, upper=18.0 * sf_ratio_dv, scaler=payload_pos_scaler
             )
             # Lateral translation (y): tight bounds matching MLG column [5.0, 6.0] m for longitudinal tension trade-off
             design_variables['apu_center_y'] = DVInfo(
-                variable=apu_center_y, lower=5.0 * sf_ratio_dv, upper=6.0 * sf_ratio_dv, scaler=1.0 / scale_factor
+                variable=apu_center_y, lower=5.0 * sf_ratio_dv, upper=6.0 * sf_ratio_dv, scaler=payload_pos_scaler
             )
     design_variables['ttop_dvs'] = DVInfo(variable=ttop_dvs, lower=t_min_gauge, upper=t_max_gauge, scaler=thick_scaler)
-    design_variables['tweb_dvs'] = DVInfo(variable=tweb_dvs, lower=t_min_gauge, upper=t_max_gauge, scaler=thick_scaler)
+    design_variables['tweb_dvs'] = DVInfo(variable=tweb_dvs, lower=t_min_gauge, upper=t_max_gauge, scaler=tweb_scaler)
     if include_elevator:
         design_variables['elevator_angle'] = DVInfo(variable=elevator_angle, lower=-25.0*np.pi/180, upper=25.0*np.pi/180, scaler=1.e1)
     if include_camber:
@@ -1315,8 +1343,6 @@ if geometry_parameterization_formulation == 'implicit':
                 pitch_ss.value = float(np.asarray(prior_data['dv_opt_pitch_ss']).flatten()[0])
             if 'dv_opt_payload_cg' in prior_data and geonic_payload_mode == 'none':
                 payload_cg.value = float(np.asarray(prior_data['dv_opt_payload_cg']).flatten()[0])
-            if 'dv_opt_misc_cg' in prior_data and use_geonic:
-                misc_cg.value = float(np.asarray(prior_data['dv_opt_misc_cg']).flatten()[0])
             if use_geonic and geonic_payload_mode in {'oversized', 'both'} and 'dv_opt_payload_center_x' in prior_data:
                 payload_center_x.value = float(np.asarray(prior_data['dv_opt_payload_center_x']).flatten()[0])
             if use_geonic and geonic_payload_mode in {'pallets', 'both'} and 'dv_opt_pallet_stack_center_x' in prior_data:
@@ -1345,6 +1371,10 @@ if geometry_parameterization_formulation == 'implicit':
         [chord_stretch_states[i] for i in range(num_chord_stations - 1, 0, -1)] +
         [chord_stretch_states[i] for i in range(num_chord_stations)]
     )
+    if enforce_chord_monotonicity:
+        chord_monotonicity = chord_stretch_states[1:] - chord_stretch_states[:-1]
+        chord_monotonicity.name = 'chord_monotonicity_constraint'
+        chord_monotonicity.set_as_constraint(upper=0.0, scaler=1.0 / scale_factor)
     sweep_params = csdl.concatenate(
         [sweep_full_half[i] for i in range(num_chord_stations - 1, 0, -1)] +
         [sweep_full_half[i] for i in range(num_chord_stations)]
@@ -1368,8 +1398,8 @@ elif geometry_parameterization_formulation == 'explicit':
     init_twist = np.zeros(num_chord_stations)
     init_span = np.array([0.0])
     init_elev = 0.0
-    init_pitch = 5.0 * np.pi / 180.0
-    init_pitch_ss = 10.0 * np.pi / 180.0
+    init_pitch = 2.5 * np.pi / 180.0
+    init_pitch_ss = 7.0 * np.pi / 180.0
     if include_neg1g_sizing:
         init_pitch_neg1g = -5.0 * np.pi / 180.0
     init_ttop_val = np.ones(num_thickness_stations) * t_nominal
@@ -1418,44 +1448,41 @@ elif geometry_parameterization_formulation == 'explicit':
         design_variables['payload_cg'] = DVInfo(
             variable=payload_cg, lower=0.05, upper=0.95, scaler=1.e1
         )
+    payload_pos_scaler = 7.5 / float(scale_factor)
     if geonic_payload_mode in {'oversized', 'both'}:
         design_variables['payload_center_x'] = DVInfo(
-            variable=payload_center_x, lower=0.0, upper=10.0, scaler=1.0 / scale_factor
+            variable=payload_center_x, lower=0.0, upper=10.0, scaler=payload_pos_scaler
         )
     if geonic_payload_mode in {'pallets', 'both'}:
         design_variables['pallet_stack_center_x'] = DVInfo(
-            variable=pallet_stack_center_x, lower=0.0, upper=10.0, scaler=1.0 / scale_factor
-        )
-    if use_geonic:
-        design_variables['misc_cg'] = DVInfo(
-            variable=misc_cg, lower=0.05, upper=0.95, scaler=1.e1
+            variable=pallet_stack_center_x, lower=0.0, upper=10.0, scaler=payload_pos_scaler
         )
     if use_geonic_subsystems:
         sf_ratio_dv = float(scale_factor) / 7.5
         if 'nlg' in active_subsystems:
             design_variables['nlg_center_x'] = DVInfo(
-                variable=nlg_center_x, lower=-10.0 * sf_ratio_dv, upper=5.0 * sf_ratio_dv, scaler=1.0 / scale_factor
+                variable=nlg_center_x, lower=-10.0 * sf_ratio_dv, upper=5.0 * sf_ratio_dv, scaler=payload_pos_scaler
             )
         if 'mlg' in active_subsystems:
             # Longitudinal translation (x): gives optimizer freedom for OML shaping & tip-back feasibility
             design_variables['mlg_center_x'] = DVInfo(
-                variable=mlg_center_x, lower=0.0, upper=15.0 * sf_ratio_dv, scaler=1.0 / scale_factor
+                variable=mlg_center_x, lower=0.0, upper=15.0 * sf_ratio_dv, scaler=payload_pos_scaler
             )
             # Lateral translation (y): realistic spacing [5.0, 6.0] m (clears pallets at 4.3 m; in-line with APU column)
             design_variables['mlg_center_y'] = DVInfo(
-                variable=mlg_center_y, lower=5.0 * sf_ratio_dv, upper=6.0 * sf_ratio_dv, scaler=1.0 / scale_factor
+                variable=mlg_center_y, lower=5.0 * sf_ratio_dv, upper=6.0 * sf_ratio_dv, scaler=payload_pos_scaler
             )
         if 'apu' in active_subsystems:
             # Longitudinal translation (x): gives optimizer freedom for OML shaping
             design_variables['apu_center_x'] = DVInfo(
-                variable=apu_center_x, lower=0.0, upper=18.0 * sf_ratio_dv, scaler=1.0 / scale_factor
+                variable=apu_center_x, lower=0.0, upper=18.0 * sf_ratio_dv, scaler=payload_pos_scaler
             )
             # Lateral translation (y): tight bounds matching MLG column [5.0, 6.0] m for longitudinal tension trade-off
             design_variables['apu_center_y'] = DVInfo(
-                variable=apu_center_y, lower=5.0 * sf_ratio_dv, upper=6.0 * sf_ratio_dv, scaler=1.0 / scale_factor
+                variable=apu_center_y, lower=5.0 * sf_ratio_dv, upper=6.0 * sf_ratio_dv, scaler=payload_pos_scaler
             )
     design_variables['ttop_dvs'] = DVInfo(variable=ttop_dvs, lower=t_min_gauge, upper=t_max_gauge, scaler=thick_scaler)
-    design_variables['tweb_dvs'] = DVInfo(variable=tweb_dvs, lower=t_min_gauge, upper=t_max_gauge, scaler=thick_scaler)
+    design_variables['tweb_dvs'] = DVInfo(variable=tweb_dvs, lower=t_min_gauge, upper=t_max_gauge, scaler=tweb_scaler)
     if include_elevator:
         design_variables['elevator_angle'] = DVInfo(variable=elevator_angle, lower=-25.0*np.pi/180, upper=25.0*np.pi/180, scaler=1.e1)
     if include_camber:
@@ -1530,8 +1557,6 @@ elif geometry_parameterization_formulation == 'explicit':
                 pitch_ss.value = float(np.asarray(prior_data['dv_opt_pitch_ss']).flatten()[0])
             if 'dv_opt_payload_cg' in prior_data and geonic_payload_mode == 'none':
                 payload_cg.value = float(np.asarray(prior_data['dv_opt_payload_cg']).flatten()[0])
-            if 'dv_opt_misc_cg' in prior_data and use_geonic:
-                misc_cg.value = float(np.asarray(prior_data['dv_opt_misc_cg']).flatten()[0])
             if use_geonic and geonic_payload_mode in {'oversized', 'both'} and 'dv_opt_payload_center_x' in prior_data:
                 payload_center_x.value = float(np.asarray(prior_data['dv_opt_payload_center_x']).flatten()[0])
             if use_geonic and geonic_payload_mode in {'pallets', 'both'} and 'dv_opt_pallet_stack_center_x' in prior_data:
@@ -1552,6 +1577,10 @@ elif geometry_parameterization_formulation == 'explicit':
         [chord_stretch_dvs[i] for i in range(num_chord_stations - 1, 0, -1)] +
         [chord_stretch_dvs[i] for i in range(num_chord_stations)]
     )
+    if enforce_chord_monotonicity:
+        chord_monotonicity = chord_stretch_dvs[1:] - chord_stretch_dvs[:-1]
+        chord_monotonicity.name = 'chord_monotonicity_constraint'
+        chord_monotonicity.set_as_constraint(upper=0.0, scaler=1.0 / scale_factor)
     sweep_params = csdl.concatenate(
         [sweep_dvs[i] for i in range(num_chord_stations - 1, 0, -1)] +
         [sweep_dvs[i] for i in range(num_chord_stations)]
@@ -1839,14 +1868,25 @@ if use_geonic_subsystems:
     upper_beam_mesh_body = geometry.evaluate(projected_upper_beam_mesh, plot=False)
     lower_beam_mesh_body = geometry.evaluate(projected_lower_beam_mesh, plot=False)
 
-    node_chords_body = te_mesh_body[:, 0] - le_mesh_body[:, 0]
+    node_chords_body = csdl.sqrt((te_mesh_body[:, 0] - le_mesh_body[:, 0]) ** 2 + (te_mesh_body[:, 2] - le_mesh_body[:, 2]) ** 2 + 1e-12)
     local_chord_body = 0.5 * (node_chords_body[:-1] + node_chords_body[1:])
-    box_diff_z_body = upper_beam_mesh_body[:, 2] - lower_beam_mesh_body[:, 2]
-    node_heights_body = csdl.matvec(W_box_mat, box_diff_z_body)
-    local_height_body = 0.5 * (node_heights_body[:-1] + node_heights_body[1:])
+    box_height_body, _ = compute_effective_box_height(
+        upper_box_pts=upper_beam_mesh_body,
+        lower_box_pts=lower_beam_mesh_body,
+        le_mesh=le_mesh_body,
+        te_mesh=te_mesh_body,
+        w_box_mat=W_box_mat,
+        num_box_samples=num_box_samples,
+        num_beam_nodes=num_beam_nodes,
+        box_height_factor=box_height_factor,
+        scale_factor=scale_factor,
+    )
 
-    box_width_body = 0.45 * local_chord_body
-    box_height_body = box_height_factor * local_height_body
+    box_width_body = compute_swept_box_width(
+        local_chord=local_chord_body,
+        beam_mesh=beam_mesh_body,
+        spar_chord_fraction=0.45,
+    )
     y_elem_np_body = 0.5 * (y_beam_span[:-1] + y_beam_span[1:])
     y_norm_elem_body = (y_elem_np_body / (4.99 * scale_factor)).reshape((-1, 1))
     ttop_func_body = lfs.Function(space=thickness_space, coefficients=ttop_dvs)
@@ -2182,7 +2222,7 @@ if use_geonic:
         # CG consistency equality constraint: payload_center_x - pallet_stack_center_x = 0
         payload_cg_consistency = payload_center_x - pallet_stack_center_x
         payload_cg_consistency.name = 'payload_cg_consistency_constraint'
-        payload_cg_consistency.set_as_constraint(equals=0.0, scaler=1.0 / scale_factor)
+        payload_cg_consistency.set_as_constraint(equals=0.0, scaler=7.5 / float(scale_factor))
 
     # Compute rotated inertial CGs for active cases
     if geonic_payload_mode in {'oversized', 'both'}:
@@ -2460,11 +2500,11 @@ if use_geonic_subsystems:
                 if geonic_aggregation_mode == 'pairwise':
                     act_c_s = aggregate_constraints_by_mode(act_raw_s, act_part_groups_list[s_idx], 'unaggregated')
                     act_c_s.name = f'geonic_actuator_{s_idx}_oml_clearance'
-                    act_c_s.set_as_constraint(upper=0.0, scaler=1.0)
+                    act_c_s.set_as_constraint(upper=0.0, scaler=3.0)
                 elif geonic_aggregation_mode != 'full_aggregation':
                     act_c_s = aggregate_constraints_by_mode(act_raw_s, act_part_groups_list[s_idx], geonic_aggregation_mode)
                     act_c_s.name = f'geonic_actuator_{s_idx}_oml_clearance'
-                    act_c_s.set_as_constraint(upper=0.0, scaler=1.0)
+                    act_c_s.set_as_constraint(upper=0.0, scaler=3.0)
             if len(act_int_raw_list) > 0:
                 actuator_oml_margin = -csdl.maximum(csdl.concatenate(act_int_raw_list), axes=(0,), rho=50.0)
                 actuator_oml_margin.name = 'actuator_oml_margin'
@@ -2662,19 +2702,41 @@ te_drag_mesh = geometry.evaluate(projected_te_drag_mesh, plot=False)
 strip_upper_mesh = geometry.evaluate(projected_strip_upper_skin, plot=False)
 strip_lower_mesh = geometry.evaluate(projected_strip_lower_skin, plot=False)
 
-# Compute local chord from projected mesh (leading edge to trailing edge distance)
-node_chords = te_mesh[:,0] - le_mesh[:,0]
+# Compute local chord (twist/pitch-invariant) and effective wingbox height across 15% to 60% chord
+node_chords = csdl.sqrt((te_mesh[:, 0] - le_mesh[:, 0]) ** 2 + (te_mesh[:, 2] - le_mesh[:, 2]) ** 2 + 1e-12)
 local_chord = 0.5 * (node_chords[:-1] + node_chords[1:])
 
-# Compute area-weighted wingbox height across 15% to 60% chord via composite Simpson's rule
-box_diff_z = upper_beam_mesh[:, 2] - lower_beam_mesh[:, 2]
-node_heights = csdl.matvec(W_box_mat, box_diff_z)
+# Drag strip leading/trailing/half-chord kinematics and sweep angle (used by swept PG & wave drag)
+le_strip_center = 0.5 * (le_drag_mesh[:-1, :] + le_drag_mesh[1:, :])
+te_strip_center = 0.5 * (te_drag_mesh[:-1, :] + te_drag_mesh[1:, :])
+mid_chord_drag_pts = 0.5 * (le_strip_center + te_strip_center)
+strip_sweep_halfchord = compute_half_chord_sweep(mid_chord_drag_pts)
+cos_sweep_stations = (
+    csdl.matvec(csdl.Variable(value=M_drag_to_stations), csdl.cos(strip_sweep_halfchord))
+    if use_swept_stratford else None
+)
+max_half_chord_sweep = csdl.maximum(strip_sweep_halfchord, axes=(0,), rho=50.0)
+half_chord_sweep_excess = max_half_chord_sweep - (60.0 * np.pi / 180.0)
+
+box_height, node_heights = compute_effective_box_height(
+    upper_box_pts=upper_beam_mesh,
+    lower_box_pts=lower_beam_mesh,
+    le_mesh=le_mesh,
+    te_mesh=te_mesh,
+    w_box_mat=W_box_mat,
+    num_box_samples=num_box_samples,
+    num_beam_nodes=num_beam_nodes,
+    box_height_factor=box_height_factor,
+    scale_factor=scale_factor,
+)
 local_height = 0.5 * (node_heights[:-1] + node_heights[1:])
 
-# Define wingbox cross-section along the span
-# Wingbox width is distance between front and rear spar (0.60 - 0.15 = 45% chord); height is scaled by box_height_factor
-box_width = 0.45 * local_chord
-box_height = box_height_factor * local_height
+# Spar-normal wingbox width between front and rear spars (45% streamwise chord projected perpendicular to beam)
+box_width = compute_swept_box_width(
+    local_chord=local_chord,
+    beam_mesh=beam_mesh,
+    spar_chord_fraction=0.45,
+)
 
 # Evaluate B-spline thickness parameterization at element midpoints
 num_beam_elements = num_beam_nodes - 1
@@ -2686,12 +2748,18 @@ tweb_func = lfs.Function(space=thickness_space, coefficients=tweb_dvs)
 ttop_elem = ttop_func.evaluate(y_norm_elem)
 tweb_elem = tweb_func.evaluate(y_norm_elem)
 
-beam_cs = aframe.CSBox(
+beam_cs = BredtCSBox(
     height=box_height,
     width=box_width,
     ttop=ttop_elem,
     tbot=ttop_elem,
     tweb=tweb_elem,
+    include_buckling=True,
+    allowable_stress=276.0e6 / 1.5,
+    E=69.0e9,
+    nu=0.33,
+    rib_pitch=0.1 * scale_factor,
+    stiffener_pitch=(0.25 / 7.5) * scale_factor,
 )
 
 # Beam material (Aluminum: E = 69 GPa, G = 26 GPa, density = 2700 kg/m^3)
@@ -2724,18 +2792,18 @@ if use_geonic:
     y_payload = active_inertial_cg[1]
     z_payload = active_inertial_cg[2]
 
-    # Misc weight CG is normalized by root chord: x_misc = x_le_root + misc_cg * root_chord
-    # Fixed in y (symmetry plane, y=0) and z (beam midplane):
-    x_misc = x_le_root + misc_cg * root_chord
+    # Anchor non-payload airframe/systems mass physically to structural wingbox CG
+    x_misc = x_struct
     y_misc = csdl.Variable(value=np.array([0.0]))
-    z_misc = 0.5 * (upper_beam_mesh[0, 2] + lower_beam_mesh[0, 2])
+    z_misc = z_struct
+    misc_cg = (x_misc - x_le_root) / (root_chord + 1e-12)
 else:
     x_payload = x_le_root + payload_cg * root_chord
     y_payload = csdl.Variable(value=np.array([0.0]))
     z_payload = 0.5 * (upper_beam_mesh[0, 2] + lower_beam_mesh[0, 2])
-    x_misc = x_payload
+    x_misc = x_struct
     y_misc = y_payload
-    z_misc = z_payload
+    z_misc = z_struct
 
 cargo_mass = payload_weight / 9.81
 misc_mass = misc_weight / 9.81
@@ -2818,10 +2886,10 @@ if use_geonic_subsystems:
             x_payload_body = pallet_stack_center_x
         else:
             x_payload_body = 0.5 * (payload_center_x + pallet_stack_center_x)
-        x_misc_body = le_mesh_body[0, 0] + misc_cg * (te_mesh_body[0, 0] - le_mesh_body[0, 0])
+        x_misc_body = x_struct_body
     else:
         x_payload_body = le_mesh_body[0, 0] + payload_cg * (te_mesh_body[0, 0] - le_mesh_body[0, 0])
-        x_misc_body = x_payload_body
+        x_misc_body = x_struct_body
 
     nlg_bx = nlg_center_x if 'nlg' in active_subsystems else 0.0
     mlg_bx = mlg_center_x if 'mlg' in active_subsystems else 0.0
@@ -2838,7 +2906,7 @@ if use_geonic_subsystems:
     if 'mlg' in active_subsystems:
         mlg_tipback_constraint = (x_cg_body + 0.8 * sf_ratio_mass) - mlg_center_x
         mlg_tipback_constraint.name = 'mlg_tipback_constraint'
-        mlg_tipback_constraint.set_as_constraint(upper=0.0, scaler=1.0 / scale_factor)
+        mlg_tipback_constraint.set_as_constraint(upper=0.0, scaler=7.5 / float(scale_factor))
         mlg_tipback_margin = -mlg_tipback_constraint
         mlg_tipback_margin.name = 'mlg_tipback_margin'
 else:
@@ -2901,28 +2969,88 @@ recorder.inline = False
 
 outputs = panel_method.evaluate()
 
+# Apply consistent symmetric swept-wing Prandtl-Glauert compressibility:
+# VortexAD scales incompressible Cp by unswept beta_inf = sqrt(1 - M_inf^2), which
+# artificially boosts highly swept wingtip suction/lift by beta_inf / beta_n.
+# Here we rescale every panel using local simple-sweep beta_n = sqrt(1 - (M_inf cos Lambda)^2).
+dynamic_panel_centers = geometry.evaluate(projected_panel_centers, plot=False)
+dynamic_panel_centers_right = dynamic_panel_centers[:num_right_panels, :]
 
-CL = outputs['CL']
-CDi = outputs['CDi_Trefftz']
-L = outputs['L']
+sweep_all_panels = csdl.matvec(csdl.Variable(value=M_drag_to_all_panels), strip_sweep_halfchord)
+cos_sw_all = csdl.cos(sweep_all_panels)
+
+panel_area_all = outputs['panel_area'][0]
+panel_normal_all = outputs['panel_normal'][0]
+moment_arms_all = dynamic_panel_centers - csdl.expand(r_cg, dynamic_panel_centers.shape, 'j->ij')
+
+cp_incomp_list = []
+cp_swept_uncut_list = []
+cp_swept_list = []
+beta_n_list = []
+dF_swept_list = []
+L_panel_swept_list = []
+L_swept_list = []
+M_swept_list = []
+
+for node_i in range(num_nodes):
+    v_inf_k = atm_speeds[node_i]
+    mach_k = atm_mach_numbers[node_i]
+    q_k = 0.5 * rho_array[node_i] * (v_inf_k ** 2)
+    m_n_k = mach_k * cos_sw_all
+    beta_n_k = csdl.sqrt(sp_floor(1.0 - m_n_k ** 2, 0.05, 50.0))
+
+    cp_incomp_k = 1.0 - (outputs['V_mag'][node_i] / v_inf_k) ** 2
+    cp_swept_uncut_k = cp_incomp_k / beta_n_k
+    cp_swept_k = sp_floor(cp_swept_uncut_k, -5.0, 100.0)
+    delta_cp_k = cp_swept_k - outputs['Cp'][node_i]
+
+    delta_scale_k = -q_k * panel_area_all * delta_cp_k
+    delta_dF_k = csdl.expand(delta_scale_k, panel_normal_all.shape, 'i->ij') * panel_normal_all
+    dF_swept_k = outputs['panel_forces'][node_i] + delta_dF_k
+
+    cos_a_k = v_stacked[node_i, 0] / v_inf_k
+    sin_a_k = v_stacked[node_i, 2] / v_inf_k
+    delta_L_panel_k = delta_dF_k[:, 2] * cos_a_k - delta_dF_k[:, 0] * sin_a_k
+    L_panel_swept_k = outputs['L_panel'][node_i] + delta_L_panel_k
+    L_swept_k = outputs['L'][node_i] + csdl.sum(delta_L_panel_k)
+    delta_M_k = csdl.sum(csdl.cross(moment_arms_all, delta_dF_k, axis=1), axes=(0,))
+    M_swept_k = outputs['M'][node_i] + delta_M_k
+
+    cp_incomp_list.append(csdl.reshape(cp_incomp_k, (1, -1)))
+    cp_swept_uncut_list.append(csdl.reshape(cp_swept_uncut_k, (1, -1)))
+    cp_swept_list.append(csdl.reshape(cp_swept_k, (1, -1)))
+    beta_n_list.append(csdl.reshape(beta_n_k, (1, -1)))
+    dF_swept_list.append(csdl.reshape(dF_swept_k, (1, -1, 3)))
+    L_panel_swept_list.append(csdl.reshape(L_panel_swept_k, (1, -1)))
+    L_swept_list.append(csdl.reshape(L_swept_k, (1,)))
+    M_swept_list.append(csdl.reshape(M_swept_k, (1, 3)))
+
+cp_incomp_nodes = csdl.concatenate(cp_incomp_list, axis=0)
+cp_swept_uncut_nodes = csdl.concatenate(cp_swept_uncut_list, axis=0)
+Cp = csdl.concatenate(cp_swept_list, axis=0)
+beta_n_nodes = csdl.concatenate(beta_n_list, axis=0)
+panel_forces_swept = csdl.concatenate(dF_swept_list, axis=0)
+L_panel_swept = csdl.concatenate(L_panel_swept_list, axis=0)
+L = csdl.concatenate(L_swept_list, axis=0)
+M = csdl.concatenate(M_swept_list, axis=0)
+
+q_nodes = 0.5 * rho_array * (atm_speeds ** 2)
+CL = L / (q_nodes * planform_area)
+CM = M / csdl.expand(q_nodes * planform_area, M.shape, 'i->ij')
+CDi = outputs['CDi_Trefftz'] * ((L / (outputs['L'] + 1e-12)) ** 2)
 Di = outputs['Di']
-M = outputs['M']
-CM = outputs['CM']
-Cp = outputs['Cp']
 mu_w = outputs['mu_w']
-trefftz_lift_ratio = outputs['lift_ratio']
+trefftz_lift_ratio = outputs['lift_ratio'] * (L / (outputs['L'] + 1e-12))
 
 # endregion Aerodynamic solver (panel method)
 
 # region Structural solver (beam loads & stress)
 # Rigorously map aerodynamic panel forces from right half-span panels to beam structural nodes
-dynamic_panel_centers = geometry.evaluate(projected_panel_centers, plot=False)
-dynamic_panel_centers_right = dynamic_panel_centers[:num_right_panels, :]
-panel_forces_right_cruise = outputs['panel_forces'][0, :num_right_panels, :] # shape (num_right_panels, 3) from Node 0 (cruise)
-panel_lift_right_cruise = outputs['L_panel'][0, :num_right_panels]
-panel_forces_right_ss = outputs['panel_forces'][2, :num_right_panels, :] # shape (num_right_panels, 3) from Node 2 (structural sizing pull-up)
+panel_forces_right_cruise = panel_forces_swept[0, :num_right_panels, :] # shape (num_right_panels, 3) from Node 0 (cruise)
+panel_lift_right_cruise = L_panel_swept[0, :num_right_panels]
+panel_forces_right_ss = panel_forces_swept[2, :num_right_panels, :] # shape (num_right_panels, 3) from Node 2 (structural sizing pull-up)
 if include_neg1g_sizing:
-    panel_forces_right_neg1g = outputs['panel_forces'][3, :num_right_panels, :] # shape (num_right_panels, 3) from Node 3 (-1.0g push-down)
+    panel_forces_right_neg1g = panel_forces_swept[3, :num_right_panels, :] # shape (num_right_panels, 3) from Node 3 (-1.0g push-down)
 
 # Structural sizing pull-up maneuver stall closure evaluation
 if stall_model == 'stratford_closure':
@@ -2945,6 +3073,9 @@ if stall_model == 'stratford_closure':
         strip_tc=None,
         strip_areas=None,
         stall_topology=stall_closure_topology,
+        beta_panels=beta_n_nodes[2],
+        check_lower_surface=enforce_maneuver_attachment_constraint,
+        cos_sweep_stations=cos_sweep_stations,
     )
     panel_forces_ss_active = stall_ss['panel_forces_corrected_right']
     f_attached_ss = stall_ss['f_attached']
@@ -2997,7 +3128,7 @@ frame.solve()
 beam_displacement = frame.displacement['wing_spar']
 beam_rotation = frame.rotation['wing_spar']
 tip_twist_ss = beam_rotation[-1, 1]
-beam_stress = frame.compute_stress()['wing_spar'] # shape (num_beam_elements, 5)
+beam_stress = frame.compute_stress()['wing_spar'] # shape (num_beam_elements, 6)
 
 # Cross-sectional stress aggregation per element using csdl.maximum with rho=1.0
 elem_max_stress = csdl.maximum(beam_stress, axes=(1,), rho=1.0) # shape (num_beam_elements,)
@@ -3097,15 +3228,22 @@ stresses_to_enforce = dv_stresses if enforce_tip_stress else dv_stresses[:-1]
 safety_factor = 1.5
 yield_stress = 276.0e6
 allowable_stress = yield_stress / safety_factor  # 184.0 MPa
-stress_scaler_factor = float(os.environ.get('STRESS_CONSTRAINT_SCALER_FACTOR', '0.2'))
+stress_scaler_factor = float(os.environ.get('STRESS_CONSTRAINT_SCALER_FACTOR', '0.4'))
 stress_constraint_scaler = stress_scaler_factor / allowable_stress
-# dv_stresses.set_as_constraint(upper=allowable_stress, scaler=stress_constraint_scaler)
-stresses_to_enforce.set_as_constraint(upper=allowable_stress, scaler=stress_constraint_scaler)
+# Enforce log(stress / allowable) <= 0 with smooth positive floor: preserves the exact feasible set and
+# boundary gradient (1/allowable)*d(stress)/dx at yield, while preventing 1/t^3 buckling Jacobian blow-up
+# if an early SQP step visits thin gauges and avoiding flat zero-gradient when initially over-thick.
+stresses_pos = 0.5 * (stresses_to_enforce + csdl.sqrt(stresses_to_enforce**2 + (1.0e5)**2))
+log_stresses_constraint = csdl.log(stresses_pos / allowable_stress)
+log_stresses_constraint.name = 'structural_log_stress_constraint'
+log_stresses_constraint.set_as_constraint(upper=0.0, scaler=stress_scaler_factor)
 
 if include_neg1g_sizing:
     # Root stress constraint for -1.0g sizing condition
     root_stress_neg1g = stress_func_neg1g.evaluate(np.array([[0.0]]))
-    root_stress_neg1g.set_as_constraint(upper=allowable_stress, scaler=stress_constraint_scaler)
+    root_stress_neg1g_pos = 0.5 * (root_stress_neg1g + csdl.sqrt(root_stress_neg1g**2 + (1.0e5)**2))
+    log_root_stress_neg1g = csdl.log(root_stress_neg1g_pos / allowable_stress)
+    log_root_stress_neg1g.set_as_constraint(upper=0.0, scaler=stress_scaler_factor)
 # endregion Structural solver (beam loads & stress)
 
 
@@ -3115,11 +3253,7 @@ if include_neg1g_sizing:
 Di_Trefftz = CDi[0] * 0.5 * rho_array[0] * (cruise_speed**2) * planform_area
 
 # 2. Strip-Wise Sectional Profile & Stall Drag Model (100 strips, aerodynamic Cl & polar model)
-# Evaluate strip center leading and trailing edge points from evaluated geometry:
-le_strip_center = 0.5 * (le_drag_mesh[:-1, :] + le_drag_mesh[1:, :])
-te_strip_center = 0.5 * (te_drag_mesh[:-1, :] + te_drag_mesh[1:, :])
-
-# Chord vector components: dx (chordwise) and dz (vertical, nose up positive)
+# Chord vector components (le_strip_center and te_strip_center evaluated above for swept PG):
 dx_strip = te_strip_center[:, 0] - le_strip_center[:, 0]
 dz_strip = le_strip_center[:, 2] - te_strip_center[:, 2]
 
@@ -3150,21 +3284,15 @@ strip_sweep_qc = compute_quarter_chord_sweep(qc_drag_pts)  # shape (num_drag_str
 max_strip_qc_sweep = csdl.maximum(strip_sweep_qc, axes=(0,), rho=50.0)
 strip_qc_sweep_excess = max_strip_qc_sweep - (60.0 * np.pi / 180.0)
 
-# Strip half-chord points and aerodynamic half-chord sweep angle Lambda_c/2:
-mid_chord_drag_pts = 0.5 * (le_strip_center + te_strip_center)
-strip_sweep_halfchord = compute_half_chord_sweep(mid_chord_drag_pts)
-max_half_chord_sweep = csdl.maximum(strip_sweep_halfchord, axes=(0,), rho=50.0)
-half_chord_sweep_excess = max_half_chord_sweep - (60.0 * np.pi / 180.0)
-
 # Dynamic spanwise scaling: dy scales with wingspan stretch
 span_scale = wingspan / (10.0 * scale_factor)
 dy_aero_dyn = csdl.Variable(value=dy_aero_init) * span_scale
 
-# Map VortexAD's L_panel for local section lift coefficient cl across nodes:
+# Map swept L_panel for local section lift coefficient cl across nodes:
 # Lprime_i = L_strip_i / dy_aero_dyn
 # cl_i = Lprime_i / (q_node * c_i)
 q_inf = 0.5 * rho_array[0] * (cruise_speed ** 2)
-lift_aero_strips = csdl.matvec(csdl.Variable(value=W_strip), outputs['L_panel'][0, :num_right_panels])
+lift_aero_strips = csdl.matvec(csdl.Variable(value=W_strip), L_panel_swept[0, :num_right_panels])
 lift_prime_aero = lift_aero_strips / dy_aero_dyn
 lift_prime_drag = csdl.matvec(csdl.Variable(value=M_interp_drag), lift_prime_aero)
 cl_local_elem = lift_prime_drag / (q_inf * local_chord_drag)
@@ -3175,7 +3303,7 @@ CD_wave_nodes = []
 D_wave_nodes = []
 for node_idx in range(num_nodes):
     q_node_val = 0.5 * rho_array[node_idx] * (atm_speeds[node_idx] ** 2)
-    l_strip_node = csdl.matvec(csdl.Variable(value=W_strip), outputs['L_panel'][node_idx, :num_right_panels])
+    l_strip_node = csdl.matvec(csdl.Variable(value=W_strip), L_panel_swept[node_idx, :num_right_panels])
     lp_aero_node = l_strip_node / dy_aero_dyn
     lp_drag_node = csdl.matvec(csdl.Variable(value=M_interp_drag), lp_aero_node)
     cl_strip_node = lp_drag_node / (q_node_val * local_chord_drag)
@@ -3207,6 +3335,9 @@ for node_idx in range(num_nodes):
             dy_aero_dyn=dy_aero_dyn,
             local_chord_drag=local_chord_drag,
             panel_mask=is_lifting_surface,
+            cp_incomp_right=cp_incomp_nodes[node_idx, :num_right_panels],
+            panel_beta_right=beta_n_nodes[node_idx, :num_right_panels],
+            swept_kt=True,
             c_cal=wave_drag_c_cal,
         )
     wave_drag_results.append(node_wave)
@@ -3243,6 +3374,7 @@ ibl_results = evaluate_bwb_viscous_ibl(
     q_inf=q_inf,
     strip_area=strip_area,
     total_strip_area=total_strip_area,
+    cp_incomp_node0=cp_incomp_nodes[0],
 )
 
 CD_viscous_ibl = ibl_results['CD_viscous']
@@ -3250,8 +3382,10 @@ D_viscous_ibl = ibl_results['D_viscous']
 CD_ibl_section = ibl_results['CD_ibl_section']
 H_max_ibl = ibl_results['H_max_ibl']
 ibl_attachment_margin = ibl_results['ibl_attachment_margin']
-ibl_min_cp = ibl_results['ibl_min_cp']
-ibl_cp_cutoff_margin = ibl_results['ibl_cp_cutoff_margin']
+ibl_min_cp = -csdl.maximum(-(Cp[0, :num_right_panels] * is_lifting_surface), axes=(0,), rho=50.0)
+ibl_min_cp.name = 'ibl_min_cp'
+ibl_cp_cutoff_margin = ibl_min_cp - (-5.0)
+ibl_cp_cutoff_margin.name = 'ibl_cp_cutoff_margin'
 theta_te_upper = ibl_results['theta_te_upper']
 theta_te_lower = ibl_results['theta_te_lower']
 H_strip = ibl_results['H_strip']
@@ -3261,12 +3395,18 @@ H_section_both = ibl_results['H_section_both']
 H_upper_matrix = ibl_results['H_upper_matrix']
 
 if viscous_drag_mode == 'ibl':
-    cd_viscous_elem = ibl_results['cd_viscous_elem'] + CD0_misc
-    CD_viscous = CD_viscous_ibl + CD0_misc
+    # Decouple fixed aircraft component parasite drag area (nacelles, pylons, fins/winglets, excrescences)
+    # from variable wing area so wing chord changes only penalize actual wetted/wing boundary-layer drag.
+    S_ref_init = 10.0 * (scale_factor ** 2)
+    D_misc = CD0_misc * q_inf * S_ref_init
+    CD_misc_eff = D_misc / (q_inf * total_strip_area)
+    cd_viscous_elem_ibl = ibl_results['cd_viscous_elem']
+    cd_viscous_elem = cd_viscous_elem_ibl + CD_misc_eff
+    CD_viscous = (D_viscous_ibl + D_misc) / (q_inf * total_strip_area)
     CD_viscous.name = 'CD_viscous'
-    D_viscous = D_viscous_ibl + CD0_misc * q_inf * total_strip_area
+    D_viscous = D_viscous_ibl + D_misc
     D_viscous.name = 'D_viscous'
-    CD_ibl_section = CD_ibl_section + CD0_misc
+    CD_ibl_section = CD_ibl_section + CD_misc_eff
     CD_ibl_section.name = 'CD_ibl_section'
 
     # Fit 101-CP cubic B-spline with root symmetry S'(0)=0 to the 100 drag strip section max H values
@@ -3305,6 +3445,9 @@ if viscous_drag_mode == 'ibl':
         mu_air=csdl.Variable(value=cruise_cond['viscosity_Pa_s']),
         stratford_topology=stratford_topology,
         rho_smooth_max=stratford_rho,
+        cp_unclipped_node0=cp_swept_uncut_nodes[0],
+        check_lower_surface=True,
+        cos_sweep_stations=cos_sweep_stations,
     )
     dv_stratford_constraints = stratford_results['dv_stratford_constraints']
     max_stratford = stratford_results['max_stratford']
@@ -3315,7 +3458,7 @@ if viscous_drag_mode == 'ibl':
     # Enforce active attachment constraint across all 4 x num_stations regional sectors:
     # S <= 0.39, scaled by 1.0 / 0.39 ~ 2.564
     if enforce_stratford_constraint:
-        dv_stratford_constraints.set_as_constraint(upper=0.39, scaler=1.0 / 0.39)
+        dv_stratford_constraints.set_as_constraint(upper=0.39, scaler=0.5)
 else:
     cd_viscous_elem = CD0_total
     CD_viscous = csdl.Variable(value=CD0_total, name='CD_viscous')
@@ -3362,6 +3505,11 @@ if stall_model == 'stratford_closure':
         strip_tc=strip_tc,
         strip_areas=strip_area,
         stall_topology=stall_closure_topology,
+        beta_panels=beta_n_nodes[0],
+        check_lower_surface=True,
+        precomputed_stratford=stratford_results,
+        panel_mask=is_lifting_surface,
+        cos_sweep_stations=cos_sweep_stations,
     )
     L_corr_cruise = stall_cruise['lift_corrected']
     pitch_moment = stall_cruise['pitch_moment_corrected']
@@ -3388,10 +3536,15 @@ if stall_model == 'stratford_closure':
     CL_loss_cruise = csdl.Variable(value=0.0)
     L_loss_cruise = csdl.Variable(value=0.0)
 
-    cd_profile_elem = cd_viscous_elem + cd_polar_elem
-    CD_profile = csdl.sum(cd_profile_elem * strip_area) / total_strip_area
-    D_profile_elem = cd_profile_elem * q_inf * strip_area
-    D_profile = csdl.sum(D_profile_elem)
+    if viscous_drag_mode == 'ibl':
+        D_profile_elem = (cd_viscous_elem_ibl + cd_polar_elem) * q_inf * strip_area
+        D_profile = csdl.sum(D_profile_elem) + D_misc
+        CD_profile = D_profile / (q_inf * planform_area)
+    else:
+        cd_profile_elem = cd_viscous_elem + cd_polar_elem
+        CD_profile = csdl.sum(cd_profile_elem * strip_area) / total_strip_area
+        D_profile_elem = cd_profile_elem * q_inf * strip_area
+        D_profile = csdl.sum(D_profile_elem)
 
     lift_effective_cruise = L_corr_cruise
 
@@ -3426,14 +3579,19 @@ else:
     softplus_cl_val = (1.0 / beta_cl_stall) * csdl.softplus(beta_cl_stall * delta_cl)
     cd_stall_elem = k_stall_drag * ((softplus_cl_val / delta_cl_ref) ** 2) if include_stall_drag else 0.0
 
-    # Total profile drag coefficient per strip
-    cd_profile_elem = cd_viscous_elem + cd_polar_elem + cd_stall_elem
+    # Total profile drag coefficient per strip and decoupled fixed misc parasite force
+    if viscous_drag_mode == 'ibl':
+        D_profile_elem = (cd_viscous_elem_ibl + cd_polar_elem + cd_stall_elem) * q_inf * strip_area
+        D_profile = csdl.sum(D_profile_elem) + D_misc
+        CD_profile = D_profile / (q_inf * planform_area)
+    else:
+        cd_profile_elem = cd_viscous_elem + cd_polar_elem + cd_stall_elem
 
-    # Sectional and total profile drag [N]
-    # Normalized strictly by total_strip_area to prevent area-shrinkage numerical loopholes
-    CD_profile = csdl.sum(cd_profile_elem * strip_area) / total_strip_area
-    D_profile_elem = cd_profile_elem * q_inf * strip_area
-    D_profile = csdl.sum(D_profile_elem)
+        # Sectional and total profile drag [N]
+        # Normalized strictly by total_strip_area to prevent area-shrinkage numerical loopholes
+        CD_profile = csdl.sum(cd_profile_elem * strip_area) / total_strip_area
+        D_profile_elem = cd_profile_elem * q_inf * strip_area
+        D_profile = csdl.sum(D_profile_elem)
 
     # Sectional lift deficit penalty for cruise
     sign_cl = cl_local_elem / (cl_abs + 1.e-6)
@@ -3531,7 +3689,7 @@ objective.set_as_objective(scaler=1.0 / D_ref)
 
 # L = W constraint (Node 0: cruise condition)
 lift_trim = lift_effective_cruise - W_total
-lift_trim.set_as_constraint(equals=0.0, scaler=1.0 / (5*W_ref))
+lift_trim.set_as_constraint(equals=0.0, scaler=1.0 / W_ref)
 
 # Pitch / Moment trim constraint: My = 0 about dynamic center of mass (x_cg)
 pitch_trim = pitch_moment
@@ -3585,8 +3743,32 @@ neutral_point_x_inv = x_cg - dMy_stab_inv / dL_stab_inv
 static_margin_inviscid = (neutral_point_x_inv - x_cg) / mean_chord
 
 if stall_model == 'stratford_closure':
-    dL_stab = L[1] - L_corr_cruise
-    dMy_stab = M[1, 1] - pitch_moment
+    stall_stab = evaluate_stall_closure(
+        v_mag=outputs['V_mag'][1],
+        panel_forces_inviscid_right=panel_forces_swept[1, :num_right_panels, :],
+        l_inviscid=L[1],
+        m_inviscid=M[1],
+        dynamic_panel_centers=dynamic_panel_centers,
+        panel_normals=outputs['panel_normal'][0],
+        panel_areas=outputs['panel_area'][0],
+        mu_w_inviscid=mu_w[1:2],
+        wake_dict=outputs['wake_dict'],
+        te_edges=np.asarray(TE_properties[2]),
+        v_inf=atm_speeds[1],
+        rho=rho_array[1],
+        mach=atm_mach_numbers[1],
+        q_inf=0.5 * rho_array[1] * (atm_speeds[1] ** 2),
+        cg_ref=r_cg,
+        strip_tc=None,
+        strip_areas=None,
+        stall_topology=stall_closure_topology,
+        beta_panels=beta_n_nodes[1],
+        check_lower_surface=True,
+        evaluate_trefftz=False,
+        cos_sweep_stations=cos_sweep_stations,
+    )
+    dL_stab = stall_stab['lift_corrected'] - L_corr_cruise
+    dMy_stab = stall_stab['pitch_moment_corrected'] - pitch_moment
     neutral_point_x = x_cg - dMy_stab / dL_stab
     static_margin = (neutral_point_x - x_cg) / mean_chord
 else:
@@ -3595,7 +3777,7 @@ else:
     neutral_point_x = neutral_point_x_inv
     static_margin = static_margin_inviscid
 
-static_margin.set_as_constraint(lower=0.02, scaler=2.e1)
+static_margin.set_as_constraint(lower=0.02, scaler=5.0)
 # static_margin.set_as_constraint(equals=0.05, scaler=2.e1)
 
 # # 16-CP Cubic B-spline Fit to Beam Twist under 4.0g Maneuver Load
@@ -3765,12 +3947,12 @@ if geometry_parameterization_formulation == 'explicit':
     if 'thickness_stretch_dvs' in design_variables and 'chord_stretch_dvs' in design_variables:
         for i in range(num_chord_stations):
             tc_ratio = local_thicknesses[i] / local_chords[i]
-            tc_ratio.set_as_constraint(lower=0.06, upper=0.35, scaler=10.0)
+            tc_ratio.set_as_constraint(lower=0.06, upper=0.35, scaler=4.0)
 
     # Enforce evaluated Lambda_hc in [0, 60 deg] at every adjacent evaluation section:
     sweep_max_rad = 60.0 * np.pi / 180.0
     for i in range(num_sweep_eval_stations - 1):
-        lambda_hc_vec[i].set_as_constraint(lower=0.0, upper=sweep_max_rad, scaler=1.0 / sweep_max_rad)
+        lambda_hc_vec[i].set_as_constraint(lower=0.0, upper=sweep_max_rad, scaler=2.0)
 else:
     # For AR and Area formulation, ParameterizationSolver explicitly enforces
     # taper ratios, planform area, and aspect ratio, and sweep is bounded by sweep_angle_dvs.
@@ -3800,7 +3982,7 @@ additional_outs = [
     # Half-chord and quarter-chord sweep outputs:
     lambda_hc_vec, max_half_chord_sweep_eval, half_chord_sweep_margin_eval,
     lambda_qc_vec, max_quarter_chord_sweep, quarter_chord_sweep_margin,
-    strip_sweep_halfchord, max_half_chord_sweep, half_chord_sweep_excess,
+    strip_sweep_qc, strip_sweep_halfchord, max_half_chord_sweep, half_chord_sweep_excess,
     # Wave-drag outputs:
     strip_tc, CD_wave_array, D_wave_array, CD_wave_cruise, D_wave_cruise,
     strip_wave_cd_cruise, strip_M_dd_cruise, strip_M_crit_cruise,
@@ -3934,16 +4116,102 @@ additional_outs += [
 ]
 additional_outs += geometry_coefficients
 
+class _GroupedAeroGeomJaxSimulator(csdl.experimental.JaxSimulator):
+    """Differentiate VortexAD-coupled and pure-geometry constraints in separate concatenated passes.
+
+    Splitting constraints into VortexAD-reachable (~14 scalars) and pure-geometry/BSM3
+    (~300 scalars) keeps memory low via concatenate_ofs=True while avoiding 300+
+    redundant sequential reverse sweeps through the dense panel-method solve.
+    """
+
+    def __init__(self, *args, aero_seed_vars=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._aero_seed_vars = aero_seed_vars or []
+
+    def build_objective_constraint_derivatives(self, derivative_kwargs):
+        if self.initialized_totals:
+            return
+        self.initialized_totals = True
+
+        import rustworkx as rx
+
+        dvs = list(self.recorder.design_variables.keys())
+        objs = list(self.recorder.objectives.keys())
+        cons = list(self.recorder.constraints.keys())
+        num_dvs = sum(v.size for v in dvs)
+
+        root_g = self.recorder.get_root_graph()
+        aero_desc = set()
+        for sv in self._aero_seed_vars:
+            if sv in root_g.node_table:
+                idx = root_g.node_table[sv]
+                aero_desc.add(idx)
+                aero_desc.update(rx.descendants(root_g.rxgraph, idx))
+
+        aero_cons = [c for c in cons if c in root_g.node_table and root_g.node_table[c] in aero_desc]
+        geom_cons = [c for c in cons if c not in aero_cons]
+
+        # If grouping is trivial, fall back cleanly to standard single-pass derivative
+        if len(geom_cons) == 0 or len(aero_cons) == 0:
+            self.initialized_totals = False
+            return super().build_objective_constraint_derivatives(derivative_kwargs)
+
+        aero_ofs = objs + aero_cons
+        jac_aero = csdl.derivative(aero_ofs, dvs, as_block=True, concatenate_ofs=True)
+        jac_geom = csdl.derivative(geom_cons, dvs, as_block=True, concatenate_ofs=True)
+
+        row_slices = {}
+        off = 0
+        for v in aero_ofs:
+            row_slices[v] = (jac_aero, off, off + v.size)
+            off += v.size
+        off_g = 0
+        for v in geom_cons:
+            row_slices[v] = (jac_geom, off_g, off_g + v.size)
+            off_g += v.size
+
+        if len(objs) > 0:
+            _, s0, e0 = row_slices[objs[0]]
+            self.objective_gradient = jac_aero[s0:e0, :].reshape((1, num_dvs))
+        else:
+            self.objective_gradient = None
+
+        if len(cons) > 0:
+            con_blocks = []
+            for c in cons:
+                jac_src, sc, ec = row_slices[c]
+                con_blocks.append(jac_src[sc:ec, :])
+            self.constraint_jacobian = csdl.concatenate(con_blocks, axis=0)
+        else:
+            self.constraint_jacobian = None
+
+
 bwb_simulator_backend = os.environ.get('BWB_SIMULATOR', 'jax').strip().lower()
 if bwb_simulator_backend == 'py':
     jax_sim = csdl.experimental.PySimulator(recorder=recorder)
 elif bwb_simulator_backend == 'jax':
-    jax_sim = csdl.experimental.JaxSimulator(
-        recorder=recorder,
-        additional_inputs=[dv_info.variable for dv_info in design_variables.values()],
-        additional_outputs=additional_outs,
-        gpu=False
-    )
+    grouped_derivs = os.environ.get('BWB_GROUPED_DERIVS', '1').strip().lower() in ('1', 'true', 'yes')
+    if grouped_derivs:
+        jax_sim = _GroupedAeroGeomJaxSimulator(
+            recorder=recorder,
+            additional_inputs=[dv_info.variable for dv_info in design_variables.values()],
+            additional_outputs=additional_outs,
+            aero_seed_vars=[
+                outputs['Cp'], outputs['panel_forces'], outputs['L'],
+                outputs['M'], outputs['V_mag'], outputs['L_panel'],
+                outputs['mu_w'], outputs['CDi_Trefftz'],
+            ],
+            gpu=False,
+        )
+    else:
+        concat_ofs_derivs = os.environ.get('BWB_CONCAT_OFS_DERIVS', '1').strip().lower() in ('1', 'true', 'yes')
+        jax_sim = csdl.experimental.JaxSimulator(
+            recorder=recorder,
+            additional_inputs=[dv_info.variable for dv_info in design_variables.values()],
+            additional_outputs=additional_outs,
+            derivatives_kwargs={'concatenate_ofs': True} if concat_ofs_derivs else None,
+            gpu=False,
+        )
 else:
     raise ValueError(f"Invalid BWB_SIMULATOR '{bwb_simulator_backend}'. Must be 'jax' or 'py'.")
 
@@ -4707,7 +4975,7 @@ if __name__ == '__main__':
                     plotter.add_mesh(pal_poly, color='cyan', opacity=0.12, style='surface')
 
             if use_geonic:
-                misc_cg_val_iter = float(np.asarray(unscaled_values['misc_cg']).flatten()[0]) if 'misc_cg' in unscaled_values else float(np.asarray(jax_sim[misc_cg]).flatten()[0])
+                misc_cg_val_iter = float(np.asarray(jax_sim[misc_cg]).flatten()[0])
                 x_misc_val_iter = float(np.asarray(jax_sim[x_misc]).flatten()[0])
                 misc_cg_str = f" | misc_cg={misc_cg_val_iter*100:.1f}% ({x_misc_val_iter:.2f}m)"
             else:

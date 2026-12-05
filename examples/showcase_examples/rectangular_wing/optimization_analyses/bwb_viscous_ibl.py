@@ -40,6 +40,23 @@ def sp_floor(x, floor: float, beta: float):
     return floor + (1.0 / beta) * csdl.softplus(beta * u)
 
 
+def _exp_step(
+    y0: csdl.Variable,
+    rate: csdl.Variable,
+    source: csdl.Variable,
+    ds: csdl.Variable,
+) -> csdl.Variable:
+    """Exact integrating-factor step for y' + rate * y = source on interval ds."""
+    a = rate * ds
+    a2 = a * a
+    exp_neg_a = csdl.exp(-a)
+    w_taylor = csdl.exp(-100.0 * a2)
+    phi_taylor = 1.0 - 0.5 * a + a2 * ((1.0 / 6.0) - (1.0 / 24.0) * a)
+    phi_exact = (1.0 - exp_neg_a) * (a / (a2 + 1e-10))
+    phi1 = w_taylor * phi_taylor + (1.0 - w_taylor) * phi_exact
+    return y0 * exp_neg_a + source * ds * phi1
+
+
 def evaluate_smooth_H(H1_diff: csdl.Variable) -> csdl.Variable:
     """C-infinity smooth linear continuation of Head's shape factor H(H1).
     
@@ -190,6 +207,7 @@ def evaluate_bwb_viscous_ibl(
     q_inf: csdl.Variable,
     strip_area: csdl.Variable,
     total_strip_area: csdl.Variable,
+    cp_incomp_node0: csdl.Variable | None = None,
 ) -> Dict[str, csdl.Variable]:
     """Evaluate CSDL-native direct Head integral boundary layer and profile drag.
     
@@ -229,8 +247,9 @@ def evaluate_bwb_viscous_ibl(
     # Kinematic viscosity nu = mu / rho
     nu = mu_air / rho_cruise
 
-    # Gather Cp and panel centers
-    cp_flat = csdl.matvec(M_gather_var, cp_node0)
+    # Gather Cp and panel centers (use unclipped incompressible Cp0 for Ue when available)
+    cp_source_ue = cp_incomp_node0 if cp_incomp_node0 is not None else cp_node0
+    cp_flat = csdl.matvec(M_gather_var, cp_source_ue)
     cp_paths = csdl.reshape(cp_flat, (2, num_stations, num_chord_panels))
 
     centers_flat = csdl.matmat(M_gather_var, dynamic_panel_centers)
@@ -261,64 +280,66 @@ def evaluate_bwb_viscous_ibl(
     H1_0_val = 3.0445 + 0.8702 / ((H_0_val - 1.1) ** 1.2721)
     delta1_0 = theta_0 * H1_0_val
 
-    theta = theta_0
-    delta1 = delta1_0
+    theta = sp_floor(theta_0, EPS_THETA, BETA_THETA)
+    delta1 = sp_floor(delta1_0, EPS_THETA, BETA_THETA)
 
-    # Collect chordwise upper and lower surface H values across all steps to compute localized section max
-    H_upper_steps = [csdl.Variable(value=np.full((num_stations,), H_0_val))]
-    H_lower_steps = [csdl.Variable(value=np.full((num_stations,), H_0_val))]
-    all_H = [csdl.reshape(csdl.Variable(value=np.full((2, num_stations), H_0_val)), (-1,))]
+    # Precompute interval arclengths, convective acceleration rates, and midpoint velocities vectorized across chord
+    diff_all = centers_paths[:, :, 1:, :] - centers_paths[:, :, :-1, :]  # (2, num_stations, K-1, 3)
+    ds_all = csdl.sqrt(csdl.sum(diff_all ** 2, axes=(3,)) + 1e-12)        # (2, num_stations, K-1)
+    Ue_left_all = Ue[:, :, :-1]
+    Ue_right_all = Ue[:, :, 1:]
+    Ue_mid_all = 0.5 * (Ue_left_all + Ue_right_all)
+    dlogU_all = (Ue_right_all - Ue_left_all) / (Ue_mid_all * ds_all)
+    u_lim_all = dlogU_all * ds_all / STEP_LIMIT_RATIO
+    alpha_step_all = (u_lim_all / csdl.sqrt(1.0 + u_lim_all ** 2)) * (STEP_LIMIT_RATIO / ds_all)
 
-    # March (num_chord_panels - 1) chordwise panel intervals with second-order Runge-Kutta
+    # Collect chordwise upper and lower surface H values across all panel stations
+    H_upper_steps = []
+    H_lower_steps = []
+
+    # March (num_chord_panels - 1) chordwise intervals with positivity-preserving exponential midpoint RK2
     for k in range(num_chord_panels - 1):
-        diff = centers_paths[:, :, k+1, :] - centers_paths[:, :, k, :]
-        ds_k = csdl.sqrt(csdl.sum(diff**2, axes=(2,)) + 1e-12)
+        ds_k = ds_all[:, :, k]
+        half_ds = 0.5 * ds_k
+        alpha_step = alpha_step_all[:, :, k]
+        Ue_k = Ue_left_all[:, :, k]
+        Ue_mid = Ue_mid_all[:, :, k]
 
-        Ue_k = Ue[:, :, k]
-        Ue_next = Ue[:, :, k+1]
-
-        dlogU = (Ue_next - Ue_k) / (0.5 * (Ue_k + Ue_next) * ds_k)
-        u_lim = dlogU * ds_k / STEP_LIMIT_RATIO
-        alpha_step = (u_lim / csdl.sqrt(1.0 + u_lim**2)) * (STEP_LIMIT_RATIO / ds_k)
-
-        # RK2 Stage 1
-        th_fl = sp_floor(theta, EPS_THETA, BETA_THETA)
-        H1 = delta1 / th_fl
+        # Stage 1: evaluate rates at start of interval k, predict midpoint state over ds_k / 2
+        # theta already satisfies theta >= EPS_THETA from initialization / previous step
+        H1 = delta1 / theta
         H = evaluate_smooth_H(H1 - 3.0445)
-        all_H.append(csdl.reshape(H, (-1,)))
         H_upper_steps.append(H[0, :])
         H_lower_steps.append(H[1, :])
 
-        Re_th = sp_floor(Ue_k * th_fl / nu, EPS_RE_THETA, BETA_RE_THETA)
+        Re_th = sp_floor(Ue_k * theta / nu, EPS_RE_THETA, BETA_RE_THETA)
         Cf = 0.246 * (10.0 ** (-0.678 * H)) * (Re_th ** -0.268)
 
-        dtheta_1 = 0.5 * Cf - (H + 2.0) * th_fl * alpha_step
         H1_diff3 = sp_floor(H1 - 3.0, EPS_H1_DIFF3, BETA_H1)
-        ddelta1_1 = 0.0306 * (H1_diff3 ** -0.6169) - delta1 * alpha_step
+        entrainment_1 = 0.0306 * (H1_diff3 ** -0.6169)
 
-        th_mid = th_fl + 0.5 * ds_k * dtheta_1
-        d1_mid = delta1 + 0.5 * ds_k * ddelta1_1
-        th_mid_fl = sp_floor(th_mid, EPS_THETA, BETA_THETA)
+        th_mid_fl = sp_floor(_exp_step(theta, (H + 2.0) * alpha_step, 0.5 * Cf, half_ds), EPS_THETA, BETA_THETA)
+        d1_mid = _exp_step(delta1, alpha_step, entrainment_1, half_ds)
 
-        # RK2 Stage 2
+        # Stage 2: evaluate midpoint rates, advance full step ds_k via integrating factor
         H1_mid = d1_mid / th_mid_fl
         H_mid = evaluate_smooth_H(H1_mid - 3.0445)
 
-        Ue_mid = 0.5 * (Ue_k + Ue_next)
         Re_th_mid = sp_floor(Ue_mid * th_mid_fl / nu, EPS_RE_THETA, BETA_RE_THETA)
         Cf_mid = 0.246 * (10.0 ** (-0.678 * H_mid)) * (Re_th_mid ** -0.268)
 
-        dtheta_2 = 0.5 * Cf_mid - (H_mid + 2.0) * th_mid_fl * alpha_step
         H1_mid_diff3 = sp_floor(H1_mid - 3.0, EPS_H1_DIFF3, BETA_H1)
-        ddelta1_2 = 0.0306 * (H1_mid_diff3 ** -0.6169) - d1_mid * alpha_step
+        entrainment_2 = 0.0306 * (H1_mid_diff3 ** -0.6169)
 
-        theta = sp_floor(th_fl + ds_k * dtheta_2, EPS_THETA, BETA_THETA)
-        delta1 = sp_floor(delta1 + ds_k * ddelta1_2, EPS_THETA, BETA_THETA)
+        theta = sp_floor(_exp_step(theta, (H_mid + 2.0) * alpha_step, 0.5 * Cf_mid, ds_k), EPS_THETA, BETA_THETA)
+        delta1 = sp_floor(_exp_step(delta1, alpha_step, entrainment_2, ds_k), EPS_THETA, BETA_THETA)
 
-    # Trailing edge states
-    th_final_fl = sp_floor(theta, EPS_THETA, BETA_THETA)
+    # Trailing edge states (panel index num_chord_panels - 1)
+    th_final_fl = theta
     H1_final = delta1 / th_final_fl
     H_te = evaluate_smooth_H(H1_final - 3.0445)
+    H_upper_steps.append(H_te[0, :])
+    H_lower_steps.append(H_te[1, :])
 
     theta_te_upper = th_final_fl[0, :]
     theta_te_lower = th_final_fl[1, :]

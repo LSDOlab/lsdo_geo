@@ -14,6 +14,7 @@ from VortexAD.core.pm.trefftz_plane import trefftz_plane_drag_2d
 from .bwb_viscous_ibl import sp_floor
 from .stratford_separation import (
     build_stratford_topology,
+    compute_surface_stratford,
     S_CRIT,
     RHO_SMOOTH_MAX,
 )
@@ -152,14 +153,18 @@ def reconstruct_pre_cutoff_cp(
     v_mag: csdl.Variable,
     v_inf: csdl.Variable,
     mach: csdl.Variable,
+    beta_panels: csdl.Variable | None = None,
 ) -> csdl.Variable:
     """Reconstruct unclipped inviscid pressure coefficient from velocity magnitude.
 
-    Applies the Prandtl-Glauert compressibility correction without artificial
-    numerical Cp clipping to resolve physical suction peaks.
+    Applies either swept panel Prandtl-Glauert beta_panels = sqrt(1 - (M cos Lambda)^2)
+    or isotropic Prandtl-Glauert compressibility correction without artificial numerical
+    Cp clipping to resolve physical suction peaks.
     """
     v_ratio_sq = (v_mag / v_inf) ** 2
     cp_incomp = 1.0 - v_ratio_sq
+    if beta_panels is not None:
+        return cp_incomp / beta_panels
     mach_sq = mach ** 2
     beta = csdl.sqrt(sp_floor(1.0 - mach_sq, 0.05, 50.0))
     return cp_incomp / beta
@@ -184,6 +189,12 @@ def evaluate_stall_closure(
     strip_tc: csdl.Variable | None,
     strip_areas: csdl.Variable | None,
     stall_topology: dict,
+    beta_panels: csdl.Variable | None = None,
+    check_lower_surface: bool = True,
+    precomputed_stratford: dict | None = None,
+    evaluate_trefftz: bool = True,
+    panel_mask: csdl.Variable | np.ndarray | None = None,
+    cos_sweep_stations: csdl.Variable | None = None,
 ) -> dict:
     """Differentiable static separation stall closure across aerodynamic surfaces and wake.
 
@@ -242,17 +253,24 @@ def evaluate_stall_closure(
     M_wake_var = csdl.Variable(value=stall_topology['M_wake'])
     M_scatter_var = csdl.Variable(value=stall_topology['M_scatter_right'])
 
-    # 1. Reconstruct unclipped Cp
-    cp_uncut = reconstruct_pre_cutoff_cp(v_mag=v_mag, v_inf=v_inf, mach=mach)
+    # 1. Reconstruct unclipped Cp (using swept-PG panel beta when provided)
+    cp_uncut = reconstruct_pre_cutoff_cp(
+        v_mag=v_mag,
+        v_inf=v_inf,
+        mach=mach,
+        beta_panels=beta_panels,
+    )
 
-    # 2. Gather Cp, normals, areas, and centers on upper surface panel chains
+    # 2. Gather Cp, normals, areas, and centers on upper and lower surface panel chains
     cp_flat = csdl.matvec(M_gather_var, cp_uncut)
     cp_paths = csdl.reshape(cp_flat, (2, num_mesh_stations, num_chord_panels))
-    cp_upper = cp_paths[0]  # Shape (num_mesh_stations, num_chord_panels)
+    cp_upper = cp_paths[0]
+    cp_lower = cp_paths[1]
 
     centers_flat = csdl.matmat(M_gather_var, dynamic_panel_centers)
     centers_paths = csdl.reshape(centers_flat, (2, num_mesh_stations, num_chord_panels, 3))
-    centers_upper = centers_paths[0]  # Shape (num_mesh_stations, num_chord_panels, 3)
+    centers_upper = centers_paths[0]
+    centers_lower = centers_paths[1]
 
     normals_flat = csdl.matmat(M_gather_var, panel_normals)
     normals_paths = csdl.reshape(normals_flat, (2, num_mesh_stations, num_chord_panels, 3))
@@ -262,71 +280,74 @@ def evaluate_stall_closure(
     areas_paths = csdl.reshape(areas_flat, (2, num_mesh_stations, num_chord_panels))
     areas_upper = areas_paths[0]  # Shape (num_mesh_stations, num_chord_panels)
 
-    # 3. Evaluate Stratford separation criterion along upper chains
-    cp_min_st = -csdl.maximum(-cp_upper, axes=(1,), rho=RHO_SMOOTH_MAX)
-    cp_min_2d = csdl.expand(cp_min_st, (num_mesh_stations, num_chord_panels), 'j->ji')
-    cp_rec = sp_floor(cp_upper - cp_min_2d, 0.0, 50.0) / sp_floor(1.0 - cp_min_2d, 0.5, 50.0)
+    # 3-4. Evaluate (or reuse precomputed) cumulative downstream Stratford separation along chains
+    if precomputed_stratford is not None:
+        S_cum_upper = precomputed_stratford['S_grid_upper']
+        ds_stack = precomputed_stratford['ds_stack_upper']
+        s_total = precomputed_stratford['s_total_upper']
+    else:
+        diff_le = centers_paths[0, :, 0, :] - centers_paths[1, :, 0, :]
+        le_dist = csdl.sqrt(csdl.sum(diff_le ** 2, axes=(1,)) + 1e-12)
+        s0 = 0.5 * le_dist
+        mu_air_val = 1.4e-5  # Standard air dynamic viscosity Pa*s
 
-    diff_le = centers_paths[0, :, 0, :] - centers_paths[1, :, 0, :]
-    le_dist = csdl.sqrt(csdl.sum(diff_le**2, axes=(1,)) + 1e-12)
-    s0 = 0.5 * le_dist
-
-    # Arclengths and Stratford parameter
-    S_list = [csdl.Variable(value=np.zeros(num_mesh_stations))]
-    ds_list = [s0]
-    s_curr = s0
-
-    mu_air_val = 1.4e-5  # Standard air dynamic viscosity Pa*s
-
-    for k in range(num_chord_panels - 1):
-        diff = centers_upper[:, k + 1, :] - centers_upper[:, k, :]
-        ds_k = csdl.sqrt(csdl.sum(diff**2, axes=(1,)) + 1e-12)
-        ds_list.append(ds_k)
-        s_mid = s_curr + 0.5 * ds_k
-        s_curr = s_curr + ds_k
-
-        grad_k = (cp_rec[:, k + 1] - cp_rec[:, k]) / ds_k
-        adverse_k = sp_floor(s_mid * grad_k, 0.0, 50.0)
-        cp_rec_mid = 0.5 * (cp_rec[:, k] + cp_rec[:, k + 1])
-
-        Re_k = (rho * v_inf * s_mid) / mu_air_val
-        re_factor = (1e-6 * sp_floor(Re_k, 1000.0, 0.01)) ** (-0.1)
-
-        S_k = cp_rec_mid * csdl.sqrt(adverse_k + 1e-12) * re_factor
-        S_list.append(S_k)
-
-    # Stack S and ds along chord: shape (num_chord_panels, num_mesh_stations)
-    S_stack = csdl.concatenate([csdl.reshape(s, (1, num_mesh_stations)) for s in S_list], axis=0)
-    ds_stack = csdl.concatenate([csdl.reshape(ds, (1, num_mesh_stations)) for ds in ds_list], axis=0)
-    s_total = csdl.sum(ds_stack, axes=(0,)) + 1e-12  # Shape (num_mesh_stations,)
-
-    # 4. Cumulative downstream monotonic propagation of Stratford parameter
-    S_cum_list = [csdl.reshape(S_stack[0], (1, num_mesh_stations))]
-    for k in range(1, num_chord_panels):
-        sub_S = csdl.concatenate([csdl.reshape(S_stack[j], (1, num_mesh_stations)) for j in range(k + 1)], axis=0)
-        m = csdl.maximum(sub_S, axes=(0,), rho=RHO_SMOOTH_MAX)
-        S_cum_list.append(csdl.reshape(m, (1, num_mesh_stations)))
-
-    S_cum = csdl.concatenate(S_cum_list, axis=0)  # Shape (num_chord_panels, num_mesh_stations)
-
-    # Logistic separation activation (sharpness k=40, S_crit=0.39)
-    # Applied to cumulative peak Stratford parameter along chord
-    act_cum = 1.0 / (1.0 + csdl.exp(-K_LOGISTIC * (S_cum - S_CRIT)))  # Shape (num_chord_panels, num_mesh_stations)
-    act_cum_transpose = csdl.transpose(act_cum)                       # Shape (num_mesh_stations, num_chord_panels)
+        S_cum_upper, ds_stack, s_total = compute_surface_stratford(
+            cp_surf=cp_upper,
+            centers_surf=centers_upper,
+            s0=s0,
+            v_inf=v_inf,
+            rho=rho,
+            mu_air=mu_air_val,
+            rho_smooth_max=RHO_SMOOTH_MAX,
+            gate_after_peak=True,
+            cos_sweep=cos_sweep_stations,
+        )
+    act_cum = 1.0 / (1.0 + csdl.exp(-K_LOGISTIC * (S_cum_upper - S_CRIT)))
+    act_cum_transpose = csdl.transpose(act_cum)
 
     # 5. Integrated attached fraction f in [0.01, 1.0]
-    sep_length = csdl.sum(act_cum * ds_stack, axes=(0,))  # Shape (num_mesh_stations,)
-    f_raw = 1.0 - (sep_length / s_total)
-    f_attached = sp_floor(f_raw, F_ATTACHED_FLOOR, 50.0)  # Shape (num_mesh_stations,)
+    sep_length_upper = csdl.sum(act_cum * ds_stack, axes=(0,))
+    f_upper = sp_floor(1.0 - (sep_length_upper / s_total), F_ATTACHED_FLOOR, 50.0)
+
+    if check_lower_surface:
+        if precomputed_stratford is not None and 'S_grid_lower' in precomputed_stratford:
+            S_cum_lower = precomputed_stratford['S_grid_lower']
+            ds_stack_lower = precomputed_stratford['ds_stack_lower']
+            s_total_lower = precomputed_stratford['s_total_lower']
+        else:
+            if precomputed_stratford is not None:
+                diff_le = centers_paths[0, :, 0, :] - centers_paths[1, :, 0, :]
+                le_dist = csdl.sqrt(csdl.sum(diff_le ** 2, axes=(1,)) + 1e-12)
+                s0 = 0.5 * le_dist
+                mu_air_val = 1.4e-5
+            S_cum_lower, ds_stack_lower, s_total_lower = compute_surface_stratford(
+                cp_surf=cp_lower,
+                centers_surf=centers_lower,
+                s0=s0,
+                v_inf=v_inf,
+                rho=rho,
+                mu_air=mu_air_val,
+                rho_smooth_max=RHO_SMOOTH_MAX,
+                gate_after_peak=True,
+                cos_sweep=cos_sweep_stations,
+            )
+        act_cum_lower = 1.0 / (1.0 + csdl.exp(-K_LOGISTIC * (S_cum_lower - S_CRIT)))
+        sep_length_lower = csdl.sum(act_cum_lower * ds_stack_lower, axes=(0,))
+        f_lower = sp_floor(1.0 - (sep_length_lower / s_total_lower), F_ATTACHED_FLOOR, 50.0)
+        f_attached = 0.5 * (f_upper + f_lower - csdl.sqrt((f_upper - f_lower) ** 2 + 1e-8))
+        S_cum = 0.5 * (S_cum_upper + S_cum_lower + csdl.sqrt((S_cum_upper - S_cum_lower) ** 2 + 1e-8))
+    else:
+        f_attached = f_upper
+        S_cum = S_cum_upper
     f_attached.name = 'f_attached'
 
     # Minimum attached fraction diagnostic
     f_min = -csdl.maximum(-f_attached, axes=(0,), rho=RHO_SMOOTH_MAX)
     f_min.name = 'f_attached_min'
 
-    # 6. Kirchhoff-Helmholtz normal force target & deficit
-    # Circulation ratio r_gamma = ((1 + sqrt(f)) / 2)^2
-    sqrt_f = csdl.sqrt(f_attached)
+    # 6. Kirchhoff-Helmholtz upper-surface normal force target & deficit
+    # Circulation ratio r_gamma = ((1 + sqrt(f_upper)) / 2)^2 on lifting upper chain
+    sqrt_f = csdl.sqrt(f_upper)
     r_gamma = ((1.0 + sqrt_f) / 2.0) ** 2  # Shape (num_mesh_stations,)
     r_gamma.name = 'r_gamma'
 
@@ -387,11 +408,31 @@ def evaluate_stall_closure(
         M_corrected_y = m_inviscid + delta_My
     M_corrected_y.name = 'pitch_moment_corrected'
 
+    if not evaluate_trefftz:
+        return {
+            'panel_forces_corr_right': panel_forces_corr_right,
+            'panel_forces_corrected_right': panel_forces_corr_right,
+            'lift_corrected': L_corrected,
+            'pitch_moment_corrected': M_corrected_y,
+            'f_attached': f_attached,
+            'f_attached_min': f_min,
+            'r_gamma': r_gamma,
+            'cp_uncut': cp_uncut,
+        }
+
     # 9. Corrected Trefftz virtual wake & induced drag
-    # Map r_gamma to all 30 TE edges using static symmetry matrix M_wake
+    # Map r_gamma (and local swept-normal Prandtl-Glauert 1/beta_n when provided) to TE edges
     r_gamma_wake = csdl.matvec(M_wake_var, r_gamma)  # Shape (num_TE_edges,)
-    r_gamma_wake_exp = csdl.reshape(r_gamma_wake, (1, stall_topology['M_wake'].shape[0]))
-    mu_w_stall = r_gamma_wake_exp * mu_w_inviscid
+    if beta_panels is not None:
+        beta_flat = csdl.matvec(M_gather_var, beta_panels)
+        beta_paths = csdl.reshape(beta_flat, (2, num_mesh_stations, num_chord_panels))
+        beta_te_st = 0.5 * (beta_paths[0, :, -1] + beta_paths[1, :, -1])
+        beta_te_wake = csdl.matvec(M_wake_var, beta_te_st)
+        scale_wake = r_gamma_wake / sp_floor(beta_te_wake, 0.1, 50.0)
+    else:
+        scale_wake = r_gamma_wake
+    scale_wake_exp = csdl.reshape(scale_wake, (1, stall_topology['M_wake'].shape[0]))
+    mu_w_stall = scale_wake_exp * mu_w_inviscid
     mu_w_stall.name = 'mu_w_stall'
 
     # Evaluate 2D Trefftz plane induced drag with decambered wake
@@ -423,39 +464,25 @@ def evaluate_stall_closure(
     # cd_sep = K_SEP_BASE * (tc / 0.12) * (1 - f)^2
     unattached = 1.0 - f_attached  # Shape (num_mesh_stations,)
     if strip_tc is not None and strip_areas is not None:
-        # Interpolate drag-strip t/c and redistribute strip areas consistently onto station_span_y
-        n_drag_in = int(strip_tc.shape[0])
-        M_tc_map = stall_topology.get('M_drag_to_mesh')
-        M_area_map = stall_topology.get('M_area_drag_to_mesh')
-        if M_tc_map is not None and M_tc_map.shape[1] == n_drag_in:
-            mesh_tc = csdl.matvec(csdl.Variable(value=M_tc_map), strip_tc)
-            mesh_areas = csdl.matvec(csdl.Variable(value=M_area_map), strip_areas)
-        else:
-            # Fallback linear interpolation if drag-strip count differs from topology default
-            y_d_fb = np.linspace(0.0, float(np.max(station_span_y)), n_drag_in)
-            M_fb = np.zeros((num_mesh_stations, n_drag_in))
-            M_a_fb = np.zeros((num_mesh_stations, n_drag_in))
-            for i, ym in enumerate(station_span_y):
-                k = int(np.clip(np.searchsorted(y_d_fb, ym) - 1, 0, n_drag_in - 2))
-                t = np.clip((ym - y_d_fb[k]) / (y_d_fb[k + 1] - y_d_fb[k] + 1e-12), 0.0, 1.0)
-                M_fb[i, k], M_fb[i, k + 1] = 1.0 - t, t
-            for k, yd in enumerate(y_d_fb):
-                i = int(np.clip(np.searchsorted(station_span_y, yd) - 1, 0, num_mesh_stations - 2))
-                t = np.clip((yd - station_span_y[i]) / (station_span_y[i + 1] - station_span_y[i] + 1e-12), 0.0, 1.0)
-                M_a_fb[i, k], M_a_fb[i + 1, k] = 1.0 - t, t
-            mesh_tc = csdl.matvec(csdl.Variable(value=M_fb), strip_tc)
-            mesh_areas = csdl.matvec(csdl.Variable(value=M_a_fb), strip_areas)
-        tc_factor = mesh_tc / TC_REF
-        cd_sep_st = K_SEP_BASE * tc_factor * (unattached ** 2)
-        D_separation = q_inf * csdl.sum(cd_sep_st * mesh_areas)
+        # Interpolate station unattached indicator onto all drag strips; strip_areas is full-wing
+        M_interp_var = csdl.Variable(value=ibl_topo['M_interp_ibl'])
+        unattached_drag = csdl.matvec(M_interp_var, unattached)
+        tc_factor = strip_tc / TC_REF
+        cd_sep_drag = K_SEP_BASE * tc_factor * (unattached_drag ** 2)
+        D_separation = q_inf * csdl.sum(cd_sep_drag * strip_areas)
     else:
-        # Uniform reference thickness fallback
+        # Uniform reference thickness fallback (right semi-span chord * dy doubled for symmetry)
         cd_sep_st = K_SEP_BASE * (unattached ** 2)
         D_separation = 2.0 * q_inf * csdl.sum(cd_sep_st * (s_total * (station_span_y[1] - station_span_y[0])))
     D_separation.name = 'D_separation'
 
-    # 11. Transonic exposure diagnostic (local Mach > 1.0)
-    cp_min_wing = -csdl.maximum(-cp_uncut, axes=(0,), rho=RHO_SMOOTH_MAX)
+    # 11. Transonic exposure diagnostic (local Mach > 1.0) on lifting surfaces
+    if panel_mask is not None:
+        # Zero out non-lifting tip-cap panels before finding min Cp
+        cp_for_exp = cp_uncut[:num_right_panels] * panel_mask
+    else:
+        cp_for_exp = cp_uncut
+    cp_min_wing = -csdl.maximum(-cp_for_exp, axes=(0,), rho=RHO_SMOOTH_MAX)
     transonic_exposure = sp_floor(-cp_min_wing - 1.5, 0.0, 20.0)
     transonic_exposure.name = 'transonic_exposure'
 

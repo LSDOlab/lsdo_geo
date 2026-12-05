@@ -376,6 +376,9 @@ def evaluate_wave_drag_karman_tsien_rh(
     dy_aero_dyn: csdl.Variable,
     local_chord_drag: csdl.Variable,
     panel_mask: Union[np.ndarray, csdl.Variable] = None,
+    cp_incomp_right: Union[csdl.Variable, None] = None,
+    panel_beta_right: Union[csdl.Variable, None] = None,
+    swept_kt: bool = True,
     c_cal: float = 1.0,
     k_shock: float = 24.0,
     beta_s: float = 20.0,
@@ -441,30 +444,41 @@ def evaluate_wave_drag_karman_tsien_rh(
         - 'strip_M_n_max': peak normal Mach number per drag strip (shape: (num_drag_strips,))
         - 'abs_cl': None (placeholder for interface compatibility)
     """
-    # 1. Recover incompressible Cp0 from Prandtl-Glauert corrected Cp
-    beta_inf = csdl.sqrt(1.0 - mach_node**2 + 1e-12)
-    cp0 = beta_inf * cp_right
+    # 1. Recover incompressible Cp0 cleanly before sweep-normal transformation
+    if cp_incomp_right is not None:
+        cp0 = cp_incomp_right
+    elif panel_beta_right is not None:
+        cp0 = panel_beta_right * cp_right
+    else:
+        beta_inf = csdl.sqrt(1.0 - mach_node**2 + 1e-12)
+        cp0 = beta_inf * cp_right
 
-    # 2. Karman-Tsien denominator with differentiable smooth floor
-    d_kt = beta_inf + (mach_node**2 / (2.0 * (1.0 + beta_inf))) * cp0
-    d_kt_safe = d_min + (1.0 / beta_d) * csdl.softplus(beta_d * (d_kt - d_min))
-    cp_kt = cp0 / d_kt_safe
-
-    # 3. Static-to-freestream pressure ratio with differentiable smooth floor
-    p_ratio = 1.0 + 0.5 * gamma * (mach_node**2) * cp_kt
-    p_ratio_safe = p_min + (1.0 / beta_p) * csdl.softplus(beta_p * (p_ratio - p_min))
-
-    # 4. Isentropic local Mach number squared (avoiding sqrt to prevent derivative singularities)
-    gm1 = gamma - 1.0
-    M_loc_sq = (2.0 / gm1) * ((1.0 + 0.5 * gm1 * mach_node**2) * (p_ratio_safe ** (-gm1 / gamma)) - 1.0)
-
-    # 5. Map half-chord sweep from drag strips to each panel
+    # 2. Map half-chord sweep from drag strips to each panel
     M_drag_to_panel = wave_panel_mapping['M_drag_to_panel']
     sweep_panel = csdl.matvec(csdl.Variable(value=M_drag_to_panel), strip_sweep_halfchord)
     cos_sw = csdl.cos(sweep_panel)
 
-    # 6. Normal Mach number squared
-    M_n_sq = M_loc_sq * (cos_sw ** 2)
+    # 3. Simple-sweep normal-plane Karman-Tsien + isentropic M_n^2
+    gm1 = gamma - 1.0
+    if swept_kt:
+        cos_sw_sq = cos_sw ** 2 + 1e-12
+        m_ref = mach_node * cos_sw
+        beta_ref = csdl.sqrt(1.0 - m_ref**2 + 1e-12)
+        cp0_ref = cp0 / cos_sw_sq
+    else:
+        m_ref = mach_node
+        beta_ref = csdl.sqrt(1.0 - m_ref**2 + 1e-12)
+        cp0_ref = cp0
+
+    d_kt = beta_ref + (m_ref**2 / (2.0 * (1.0 + beta_ref))) * cp0_ref
+    d_kt_safe = d_min + (1.0 / beta_d) * csdl.softplus(beta_d * (d_kt - d_min))
+    cp_kt = cp0_ref / d_kt_safe
+
+    p_ratio = 1.0 + 0.5 * gamma * (m_ref**2) * cp_kt
+    p_ratio_safe = p_min + (1.0 / beta_p) * csdl.softplus(beta_p * (p_ratio - p_min))
+
+    M_ref_loc_sq = (2.0 / gm1) * ((1.0 + 0.5 * gm1 * m_ref**2) * (p_ratio_safe ** (-gm1 / gamma)) - 1.0)
+    M_n_sq = M_ref_loc_sq if swept_kt else M_ref_loc_sq * (cos_sw ** 2)
 
     # 7. Differentiable normal Mach number squared with smooth supersonic activation
     delta_s = (1.0 / beta_s) * csdl.softplus(beta_s * (M_n_sq - 1.0))

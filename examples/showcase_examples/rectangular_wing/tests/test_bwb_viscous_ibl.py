@@ -229,3 +229,77 @@ def test_jax_total_derivatives_vs_finite_difference():
         fd = (fp - fm) / (2 * h)
         rel_err = abs(jax_df[idx] - fd) / (abs(fd) + 1e-12)
         assert rel_err < 1e-5, f"Derivative mismatch at idx {idx}: rel_err = {rel_err}"
+
+
+def test_ibl_integrating_factor_strong_favorable_gradient():
+    """Verify exponential integrator + unclipped cp_incomp prevents H spike from LE Cp_PG > 1."""
+    import os
+    import sys
+    import meshio
+    from optimization_analyses.bwb_viscous_ibl import build_ibl_mesh_topology, evaluate_bwb_viscous_ibl
+
+    showcase_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(showcase_dir)))
+    msh_path = os.path.join(repo_root, 'examples', 'example_geometries', 'rectangular_wing', 'rectangular_wing_naca0012_10ar.msh')
+    mesh = meshio.read(msh_path)
+    topo = build_ibl_mesh_topology(mesh.points, mesh.cells_dict, scale_factor=7.5)
+    pts = mesh.points * 7.5
+    centers = pts[mesh.cells_dict['quad']].mean(axis=1)
+    total_quads = len(centers)
+
+    # Strong LE stagnation + rapid acceleration (like j=16 on baseline run):
+    # Cp_PG > +1.0 (stagnation clipping in PG), whereas Cp0 = +0.71 -> -0.60 -> +0.10
+    cp0_arr = np.zeros(total_quads)
+    for st in range(topo['num_stations']):
+        u_idx = topo['upper_indices'][st]
+        l_idx = topo['lower_indices'][st]
+        cp0_arr[u_idx] = np.concatenate([[0.71, -0.55], np.linspace(-0.55, 0.10, 18)])
+        cp0_arr[l_idx] = np.concatenate([[0.71, -0.15], np.linspace(-0.15, 0.10, 18)])
+    cp_pg_arr = cp0_arr / np.sqrt(1.0 - 0.75**2)
+
+    rec = csdl.Recorder()
+    rec.start()
+    v_inf = csdl.Variable(value=224.0)
+    rho = csdl.Variable(value=0.41)
+    q = csdl.Variable(value=0.5 * 0.41 * 224.0**2)
+    cp_pg_var = csdl.Variable(value=cp_pg_arr)
+    cp0_var = csdl.Variable(value=cp0_arr)
+    res_new = evaluate_bwb_viscous_ibl(
+        cp_node0=cp_pg_var,
+        dynamic_panel_centers=csdl.Variable(value=centers),
+        topology=topo,
+        v_cruise=v_inf,
+        rho_cruise=rho,
+        mu_air=csdl.Variable(value=1.4e-5),
+        q_inf=q,
+        strip_area=csdl.Variable(value=np.full(100, 5.6)),
+        total_strip_area=csdl.Variable(value=560.0),
+        cp_incomp_node0=cp0_var,
+    )
+    res_pg_only = evaluate_bwb_viscous_ibl(
+        cp_node0=cp_pg_var,
+        dynamic_panel_centers=csdl.Variable(value=centers),
+        topology=topo,
+        v_cruise=v_inf,
+        rho_cruise=rho,
+        mu_air=csdl.Variable(value=1.4e-5),
+        q_inf=q,
+        strip_area=csdl.Variable(value=np.full(100, 5.6)),
+        total_strip_area=csdl.Variable(value=560.0),
+    )
+    rec.stop()
+
+    sim = csdl.experimental.JaxSimulator(
+        recorder=rec,
+        additional_inputs=[cp_pg_var, cp0_var],
+        additional_outputs=[res_new['H_max_ibl'], res_new['CD_viscous'], res_pg_only['H_max_ibl']],
+        gpu=False,
+    )
+    sim.run()
+    h_new = float(np.asarray(sim[res_new['H_max_ibl']]).item())
+    h_pg = float(np.asarray(sim[res_pg_only['H_max_ibl']]).item())
+    cd_new = float(np.asarray(sim[res_new['CD_viscous']]).item())
+    # Integrating factor prevents H explosion even on clipped PG input, and unclipped Cp0 keeps H < 2.0
+    assert 1.2 < h_new < 2.0, f"Unexpected physical H_max: {h_new}"
+    assert h_pg < 2.1, f"Integrating factor failed to stabilize steep step: H_max={h_pg}"
+    assert 0.002 < cd_new < 0.015
