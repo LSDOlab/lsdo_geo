@@ -44,6 +44,8 @@ def build_stratford_topology(
     scale_factor: float = 1.0,
     b_tip_ref: float | None = None,
     aggregate_chordwise: bool = True,
+    num_drag_strips: int = 100,
+    y_drag_centers: np.ndarray | None = None,
 ) -> Dict[str, Any]:
     """Construct static topology, B-spline spaces, and 2D evaluation/aggregation structures.
 
@@ -59,6 +61,12 @@ def build_stratford_topology(
         Wing scale factor.
     b_tip_ref : float, optional
         Reference wing tip y-coordinate. If None, computed from station_span_y.
+    aggregate_chordwise : bool
+        If True, evaluate separation constraints across spanwise stations at TE.
+    num_drag_strips : int
+        Number of spanwise drag strips (default 100) forwarded to IBL topology.
+    y_drag_centers : np.ndarray, optional
+        Precomputed spanwise drag strip centers forwarded to IBL topology.
 
     Returns
     -------
@@ -70,6 +78,8 @@ def build_stratford_topology(
         points=points,
         cells_dict=cells_dict,
         scale_factor=scale_factor,
+        num_drag_strips=num_drag_strips,
+        y_drag_centers=y_drag_centers,
     )
     num_mesh_stations = ibl_topo['num_stations']
     num_chord_panels = ibl_topo.get('num_chord_panels', 20)
@@ -121,7 +131,7 @@ def build_stratford_topology(
 
     # 3. 2D Tensor-Product B-Spline Space for dense grid evaluation
     nu_dense = NU_DENSE
-    nv_dense = max(NV_DENSE, 4 * num_ffd_stations + 1) if num_ffd_stations > N_CP_V else NV_DENSE
+    nv_dense = max(NV_DENSE, 4 * num_ffd_stations + 1) if num_ffd_stations > 8 else NV_DENSE
     space_2d = lfs.BSplineSpace(
         num_parametric_dimensions=2,
         degree=(deg_u, deg_v),
@@ -171,8 +181,6 @@ def build_stratford_topology(
         'n_cp_v': n_cp_v,
         'aggregate_chordwise': aggregate_chordwise,
         'num_constraints': num_constraints,
-        'n_cp_u': n_cp_u,
-        'n_cp_v': n_cp_v,
         'nu_dense': nu_dense,
         'nv_dense': nv_dense,
         'Mu_inv': Mu_inv,
@@ -424,8 +432,8 @@ def evaluate_stratford_separation(
     S_aug = csdl.concatenate([S_valid, zero_col], axis=1)
 
     # Tensor product solve: C = Mu_inv @ S_aug @ Mv_inv.T
-    n_cp_u = stratford_topology.get('n_cp_u', N_CP_U)
-    n_cp_v = stratford_topology.get('n_cp_v', N_CP_V)
+    n_cp_u = stratford_topology['n_cp_u']
+    n_cp_v = stratford_topology['n_cp_v']
     nu_dense = stratford_topology.get('nu_dense', NU_DENSE)
     nv_dense = stratford_topology.get('nv_dense', NV_DENSE)
     temp = csdl.matmat(Mu_inv_var, S_aug)

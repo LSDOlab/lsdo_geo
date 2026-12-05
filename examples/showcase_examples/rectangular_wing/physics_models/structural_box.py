@@ -32,6 +32,89 @@ def _smooth_positive(x: csdl.Variable, eps: float = 1e-4, beta: float = 2000.0) 
     return eps + (1.0 / beta) * csdl.softplus(beta * (x - eps))
 
 
+def _compute_spar_curvature(
+    t_hat: csdl.Variable,
+    ds_beam: csdl.Variable,
+    eps_theta: float = 0.005,
+) -> csdl.Variable:
+    """Compute mesh-independent smooth spar turning curvature kappa [rad/m] per element."""
+    num_elems = t_hat.shape[0]
+    t_mirror = csdl.concatenate([
+        csdl.reshape(-t_hat[0, 0], (1,)),
+        csdl.reshape(t_hat[0, 1], (1,)),
+        csdl.reshape(-t_hat[0, 2], (1,)),
+    ])
+    dt_root = t_hat[0, :] - t_mirror
+    theta_root = csdl.reshape(
+        csdl.sqrt(csdl.sum(dt_root * dt_root) + eps_theta ** 2) - eps_theta,
+        (1,),
+    ) * 0.5
+    if num_elems == 1:
+        return theta_root / ds_beam
+
+    dt_int = t_hat[1:, :] - t_hat[:-1, :]
+    theta_int = csdl.sqrt(csdl.sum(dt_int * dt_int, axes=(1,)) + eps_theta ** 2) - eps_theta
+    theta_start = csdl.concatenate([theta_root, 0.5 * theta_int])
+    theta_end = csdl.concatenate([0.5 * theta_int, csdl.Variable(value=np.array([0.0]))])
+    return (theta_start + theta_end) / ds_beam
+
+
+def compute_swept_spar_kinematics(
+    beam_mesh: csdl.Variable,
+    le_mesh: csdl.Variable,
+    te_mesh: csdl.Variable,
+    front_frac: float = 0.15,
+    rear_frac: float = 0.60,
+) -> dict[str, csdl.Variable]:
+    """Compute 3D front/rear spar lengths, oblique cosines, and turning curvatures."""
+    fs_mesh = (1.0 - front_frac) * le_mesh + front_frac * te_mesh
+    rs_mesh = (1.0 - rear_frac) * le_mesh + rear_frac * te_mesh
+
+    def _edge_kin(mesh: csdl.Variable) -> tuple[csdl.Variable, csdl.Variable]:
+        diffs = mesh[1:, :] - mesh[:-1, :]
+        ds = csdl.sqrt(csdl.sum(diffs * diffs, axes=(1,)) + 1e-12)
+        t_hat = diffs / csdl.expand(ds, diffs.shape, 'i->ij')
+        return ds, t_hat
+
+    ds_beam, t_beam = _edge_kin(beam_mesh)
+    ds_fs, t_fs = _edge_kin(fs_mesh)
+    ds_rs, t_rs = _edge_kin(rs_mesh)
+
+    cos_psi_fs = _smooth_positive(csdl.sum(t_fs * t_beam, axes=(1,)), eps=0.25, beta=50.0)
+    cos_psi_rs = _smooth_positive(csdl.sum(t_rs * t_beam, axes=(1,)), eps=0.25, beta=50.0)
+
+    kappa_fs = _compute_spar_curvature(t_fs, ds_beam)
+    kappa_rs = _compute_spar_curvature(t_rs, ds_beam)
+
+    return {
+        'fs_mesh': fs_mesh,
+        'rs_mesh': rs_mesh,
+        'ds_beam': ds_beam,
+        'ds_fs': ds_fs,
+        'ds_rs': ds_rs,
+        'cos_psi_fs': cos_psi_fs,
+        'cos_psi_rs': cos_psi_rs,
+        'kappa_fs': kappa_fs,
+        'kappa_rs': kappa_rs,
+    }
+
+
+def compute_swept_web_mass_delta(
+    height: csdl.Variable,
+    ttop: csdl.Variable,
+    tbot: csdl.Variable,
+    tweb: csdl.Variable,
+    ds_beam: csdl.Variable,
+    ds_fs: csdl.Variable,
+    ds_rs: csdl.Variable,
+    density: float = 2700.0,
+) -> csdl.Variable:
+    """Full-wing web mass correction for front/rear spar arc lengths exceeding beam centerline."""
+    t_cap = 0.5 * (ttop + tbot)
+    h_i = _smooth_positive(height - t_cap, eps=1e-4, beta=2000.0)
+    return 2.0 * density * csdl.sum(h_i * tweb * (ds_fs + ds_rs - 2.0 * ds_beam))
+
+
 def compute_swept_box_width(
     local_chord: csdl.Variable,
     beam_mesh: csdl.Variable,
@@ -126,6 +209,10 @@ class BredtCSBox(aframe.CSBox):
         nu: float = 0.33,
         rib_pitch: float = 0.75,
         stiffener_pitch: float = 0.25,
+        cos_psi_fs: csdl.Variable | None = None,
+        cos_psi_rs: csdl.Variable | None = None,
+        kappa_fs: csdl.Variable | None = None,
+        kappa_rs: csdl.Variable | None = None,
     ):
         self.include_buckling = include_buckling
         self.allowable_stress = allowable_stress
@@ -133,6 +220,10 @@ class BredtCSBox(aframe.CSBox):
         self.nu = nu
         self.rib_pitch = rib_pitch
         self.stiffener_pitch = stiffener_pitch
+        self.cos_psi_fs = cos_psi_fs
+        self.cos_psi_rs = cos_psi_rs
+        self.kappa_fs = kappa_fs
+        self.kappa_rs = kappa_rs
         super().__init__(ttop=ttop, tbot=tbot, tweb=tweb, height=height, width=width)
 
     def _closed_cell_geometry(self) -> tuple[csdl.Variable, ...]:
@@ -171,7 +262,7 @@ class BredtCSBox(aframe.CSBox):
         M_z = 0.5 * (element_loads[:, 5] - element_loads[:, 11])
 
         axial_stress = F_x / self.area
-        _, _, a_m, t_top_s, t_bot_s, t_web_s = self._closed_cell_geometry()
+        _, h_m, a_m, t_top_s, t_bot_s, t_web_s = self._closed_cell_geometry()
 
         q_torsion = M_x / (2.0 * a_m)
         tau_tor_top = q_torsion / t_top_s
@@ -189,20 +280,36 @@ class BredtCSBox(aframe.CSBox):
         half_h = 0.5 * self.height
         zero_y = csdl.Variable(value=np.zeros(self.width.shape))
 
+        cos_fs_sq = (self.cos_psi_fs ** 2) if self.cos_psi_fs is not None else None
+        cos_rs_sq = (self.cos_psi_rs ** 2) if self.cos_psi_rs is not None else None
+
+        p_cap = csdl.sqrt(M_y * M_y + 1.0) / h_m
+        sigma_kick_fs = (0.5 * p_cap * self.kappa_fs / t_cap) if self.kappa_fs is not None else None
+        sigma_kick_rs = (0.5 * p_cap * self.kappa_rs / t_cap) if self.kappa_rs is not None else None
+
+        tau_shear_front = (tau_shear_web / self.cos_psi_fs) if self.cos_psi_fs is not None else tau_shear_web
+        tau_shear_rear = (tau_shear_web / self.cos_psi_rs) if self.cos_psi_rs is not None else tau_shear_web
+
         recovery_points = [
-            (-half_w, half_h, tau_tor_top),                  # 0: top-front
-            (half_w, half_h, tau_tor_top),                   # 1: top-rear
-            (half_w, -half_h, tau_tor_bot),                  # 2: bot-rear
-            (-half_w, -half_h, tau_tor_bot),                 # 3: bot-front
-            (-half_w, zero_y, tau_tor_web + tau_shear_web),  # 4: front web mid
-            (half_w, zero_y, -tau_tor_web + tau_shear_web),  # 5: rear web mid
+            (-half_w, half_h, tau_tor_top, cos_fs_sq, sigma_kick_fs, True),                   # 0: top-front
+            (half_w, half_h, tau_tor_top, cos_rs_sq, sigma_kick_rs, True),                    # 1: top-rear
+            (half_w, -half_h, tau_tor_bot, cos_rs_sq, sigma_kick_rs, True),                   # 2: bot-rear
+            (-half_w, -half_h, tau_tor_bot, cos_fs_sq, sigma_kick_fs, True),                  # 3: bot-front
+            (-half_w, zero_y, tau_tor_web + tau_shear_front, cos_fs_sq, None, False),         # 4: front web mid
+            (half_w, zero_y, -tau_tor_web + tau_shear_rear, cos_rs_sq, None, False),          # 5: rear web mid
         ]
 
         stresses = []
-        for z_pt, y_pt, tau_pt in recovery_points:
+        for z_pt, y_pt, tau_pt, cos_sq, sig_kick, is_corner in recovery_points:
             sigma_pt = axial_stress + (M_y * y_pt / self.iy) + (M_z * z_pt / self.iz)
-            vm_pt = csdl.sqrt(sigma_pt * sigma_pt + 3.0 * tau_pt * tau_pt + 1e-8)
-            stresses.append(csdl.reshape(vm_pt, (-1, 1)))
+            if is_corner and cos_sq is not None:
+                sigma_pt = sigma_pt / cos_sq
+            if sig_kick is not None:
+                abs_sig = csdl.sqrt(sigma_pt * sigma_pt + 1e-8)
+                vm_sq = sigma_pt * sigma_pt + abs_sig * sig_kick + sig_kick * sig_kick + 3.0 * tau_pt * tau_pt + 1e-8
+            else:
+                vm_sq = sigma_pt * sigma_pt + 3.0 * tau_pt * tau_pt + 1e-8
+            stresses.append(csdl.reshape(csdl.sqrt(vm_sq), (-1, 1)))
 
         if self.include_buckling:
             buck_eq = self.buckling_equivalent_stresses(
@@ -248,14 +355,16 @@ class BredtCSBox(aframe.CSBox):
         half_w = 0.5 * self.width
         half_h = 0.5 * self.height
         corner_coords = [
-            (-half_w, half_h),
-            (half_w, half_h),
-            (half_w, -half_h),
-            (-half_w, -half_h),
+            (-half_w, half_h, self.cos_psi_fs ** 2 if self.cos_psi_fs is not None else None),
+            (half_w, half_h, self.cos_psi_rs ** 2 if self.cos_psi_rs is not None else None),
+            (half_w, -half_h, self.cos_psi_rs ** 2 if self.cos_psi_rs is not None else None),
+            (-half_w, -half_h, self.cos_psi_fs ** 2 if self.cos_psi_fs is not None else None),
         ]
         comp_cols = [csdl.Variable(value=np.zeros(self.width.shape)).reshape((-1, 1))]
-        for z_pt, y_pt in corner_coords:
+        for z_pt, y_pt, cos_sq in corner_coords:
             sigma_pt = axial_stress + (M_y * y_pt / self.iy) + (M_z * z_pt / self.iz)
+            if cos_sq is not None:
+                sigma_pt = sigma_pt / cos_sq
             comp_cols.append(csdl.reshape(-sigma_pt, (-1, 1)))
         sigma_comp_max = csdl.maximum(csdl.concatenate(comp_cols, axis=1), axes=(1,), rho=1e-4)
 
@@ -275,8 +384,10 @@ class BredtCSBox(aframe.CSBox):
             + 2.0 * (0.5 * self.height) * self.tweb * (0.25 * self.height)
         )
         tau_shear_web = F_z * first_moment_q / (self.iy * 2.0 * t_web_s + 1e-8)
-        tau_front = csdl.sqrt((tau_tor_web + tau_shear_web) ** 2 + 1e-4)
-        tau_rear = csdl.sqrt((-tau_tor_web + tau_shear_web) ** 2 + 1e-4)
+        tau_shear_front = (tau_shear_web / self.cos_psi_fs) if self.cos_psi_fs is not None else tau_shear_web
+        tau_shear_rear = (tau_shear_web / self.cos_psi_rs) if self.cos_psi_rs is not None else tau_shear_web
+        tau_front = csdl.sqrt((tau_tor_web + tau_shear_front) ** 2 + 1e-4)
+        tau_rear = csdl.sqrt((-tau_tor_web + tau_shear_rear) ** 2 + 1e-4)
         tau_web_max = csdl.maximum(
             csdl.concatenate([csdl.reshape(tau_front, (-1, 1)), csdl.reshape(tau_rear, (-1, 1))], axis=1),
             axes=(1,),
@@ -294,3 +405,21 @@ class BredtCSBox(aframe.CSBox):
             [csdl.reshape(sigma_eq_flange, (-1, 1)), csdl.reshape(sigma_eq_web, (-1, 1))],
             axis=1,
         )
+
+    def compute_kick_rib_mass(
+        self,
+        element_loads: csdl.Variable,
+        ds_beam: csdl.Variable,
+        density: float = 2700.0,
+    ) -> csdl.Variable:
+        """Full-wing Maxwell minimum rib mass resisting front/rear spar kick loads."""
+        if self.kappa_fs is None and self.kappa_rs is None:
+            return csdl.Variable(value=0.0)
+        M_y = 0.5 * (element_loads[:, 4] - element_loads[:, 10])
+        w_m, h_m, _, _, _, _ = self._closed_cell_geometry()
+        p_cap = csdl.sqrt(M_y * M_y + 1.0) / h_m
+        kappa_sum = (self.kappa_fs if self.kappa_fs is not None else 0.0) + (
+            self.kappa_rs if self.kappa_rs is not None else 0.0
+        )
+        q_kick_total = 0.5 * p_cap * kappa_sum
+        return 2.0 * (density / self.allowable_stress) * csdl.sum(w_m * ds_beam * q_kick_total)

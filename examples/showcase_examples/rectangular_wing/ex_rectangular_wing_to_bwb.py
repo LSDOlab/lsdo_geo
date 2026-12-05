@@ -52,7 +52,13 @@ from physics_models.wave_drag import (
     build_panel_strip_wave_mapping,
     evaluate_wave_drag_karman_tsien_rh,
 )
-from physics_models.structural_box import BredtCSBox, compute_effective_box_height, compute_swept_box_width
+from physics_models.structural_box import (
+    BredtCSBox,
+    compute_effective_box_height,
+    compute_swept_box_width,
+    compute_swept_spar_kinematics,
+    compute_swept_web_mass_delta,
+)
 from physics_models.ar_area_bspline import BsplineTargetRegularization
 
 class CompatUnpickler(pickle.Unpickler):
@@ -101,7 +107,8 @@ enforce_chord_monotonicity: bool = os.environ.get('ENFORCE_CHORD_MONOTONICITY', 
 # -------------------------------------------------------------------------
 # a) Spanwise analysis mesh stations per semi-span (e.g., 15, 35, 60)
 #    Controls spanwise discretization of the VortexAD vortex panel mesh.
-num_spanwise_sections: int = 35
+# num_spanwise_sections: int = 35
+num_spanwise_sections: int = 60
 if 'BWB_NUM_SPANWISE_SECTIONS' in os.environ:
     num_spanwise_sections = int(os.environ['BWB_NUM_SPANWISE_SECTIONS'])
 elif 'BWB_NUM_SECTIONS' in os.environ:
@@ -109,8 +116,8 @@ elif 'BWB_NUM_SECTIONS' in os.environ:
 
 # b) Chordwise panel count around airfoil ring (e.g., 20, 40, 50, 60)
 #    Controls chordwise discretization around upper/lower airfoil OML.
-# num_chordwise_panels: int = 60
-num_chordwise_panels: int = 50
+num_chordwise_panels: int = 60
+# num_chordwise_panels: int = 50
 # num_chordwise_panels: int = 30
 if 'BWB_NUM_CHORDWISE_PANELS' in os.environ:
     num_chordwise_panels = int(os.environ['BWB_NUM_CHORDWISE_PANELS'])
@@ -119,8 +126,8 @@ elif 'BWB_NUM_CHORD' in os.environ:
 
 # c) Spanwise design variable stations per semi-span (e.g., 5, 6, 8)
 #    Controls number of chord, sweep, twist, camber, and thickness FFD control stations.
-# num_spanwise_dvs: int = 6
-num_spanwise_dvs: int = 5
+num_spanwise_dvs: int = 6
+# num_spanwise_dvs: int = 5
 if 'BWB_NUM_DVS' in os.environ:
     num_spanwise_dvs = int(os.environ['BWB_NUM_DVS'])
 elif 'BWB_NUM_STATIONS' in os.environ:
@@ -608,7 +615,7 @@ projected_area_le = geometry.project(area_le_physical, plot=False)
 projected_area_te = geometry.project(area_te_physical, plot=False)
 
 # Project line of beam nodes along the span at 25% chord for right half-span (y >= 0)
-num_beam_nodes = int(os.environ.get('BWB_NUM_BEAM_NODES', 15))
+num_beam_nodes = int(os.environ.get('BWB_NUM_BEAM_NODES', 29))
 if num_beam_nodes < 5:
     raise ValueError(f"BWB_NUM_BEAM_NODES must be >= 5, got {num_beam_nodes}")
 y_beam_span = np.linspace(0.0, 4.99 * scale_factor, num_beam_nodes)
@@ -818,6 +825,8 @@ stratford_topology = build_stratford_topology(
     num_ffd_stations=num_stations,
     scale_factor=1.0,
     b_tip_ref=b_tip_ref,
+    num_drag_strips=num_drag_strips,
+    y_drag_centers=y_drag_centers_init,
 )
 
 # Build static stall closure topology (shares Stratford & IBL topology)
@@ -829,6 +838,7 @@ if stall_model == 'stratford_closure':
         num_ffd_stations=num_stations,
         scale_factor=1.0,
         b_tip_ref=b_tip_ref,
+        num_drag_strips=num_drag_strips,
         y_drag_centers=y_drag_centers_init,
     )
 
@@ -1900,7 +1910,18 @@ if use_geonic_subsystems:
     elem_vecs_body = beam_mesh_body[1:, :] - beam_mesh_body[:-1, :]
     elem_lens_body = csdl.sqrt(csdl.sum(elem_vecs_body ** 2, axes=(1,)) + 1e-16)
     elem_masses_body = 2700.0 * area_body * elem_lens_body
-    structural_mass_body = 2.0 * csdl.sum(elem_masses_body)
+    kin_body = compute_swept_spar_kinematics(beam_mesh_body, le_mesh_body, te_mesh_body)
+    delta_m_web_body = compute_swept_web_mass_delta(
+        height=box_height_body,
+        ttop=ttop_elem_body,
+        tbot=ttop_elem_body,
+        tweb=tweb_elem_body,
+        ds_beam=kin_body['ds_beam'],
+        ds_fs=kin_body['ds_fs'],
+        ds_rs=kin_body['ds_rs'],
+        density=2700.0,
+    )
+    structural_mass_body = 2.0 * csdl.sum(elem_masses_body) + delta_m_web_body
     elem_mid_x_body = 0.5 * (beam_mesh_body[1:, 0] + beam_mesh_body[:-1, 0])
     x_struct_body = csdl.sum(elem_masses_body * elem_mid_x_body) / (csdl.sum(elem_masses_body) + 1e-12)
     W_total_body = structural_mass_body * 9.81 + payload_weight + misc_weight
@@ -2351,7 +2372,7 @@ if use_geonic_subsystems:
     all_subsys_margin_inputs = []
     if geonic_aggregation_mode == 'volume_only':
         dy_body = beam_mesh_body[1:, 1] - beam_mesh_body[:-1, 1]
-        V_wing_full = 2.0 * csdl.sum(local_chord_body * local_height_body * dy_body)
+        V_wing_full = 2.0 * csdl.sum(local_chord_body * box_height_body * dy_body)
         V_nlg = 8.0 * nlg_half_lengths[0] * nlg_half_lengths[1] * nlg_half_lengths[2]
         V_mlg = 8.0 * mlg_half_lengths[0] * mlg_half_lengths[1] * mlg_half_lengths[2]
         V_required = V_nlg + 2.0 * V_mlg
@@ -2731,12 +2752,13 @@ box_height, node_heights = compute_effective_box_height(
 )
 local_height = 0.5 * (node_heights[:-1] + node_heights[1:])
 
-# Spar-normal wingbox width between front and rear spars (45% streamwise chord projected perpendicular to beam)
+# Spar-normal wingbox width and 3D front/rear spar sweep/curvature kinematics
 box_width = compute_swept_box_width(
     local_chord=local_chord,
     beam_mesh=beam_mesh,
     spar_chord_fraction=0.45,
 )
+spar_kin = compute_swept_spar_kinematics(beam_mesh, le_mesh, te_mesh)
 
 # Evaluate B-spline thickness parameterization at element midpoints
 num_beam_elements = num_beam_nodes - 1
@@ -2760,6 +2782,10 @@ beam_cs = BredtCSBox(
     nu=0.33,
     rib_pitch=0.1 * scale_factor,
     stiffener_pitch=(0.25 / 7.5) * scale_factor,
+    cos_psi_fs=spar_kin['cos_psi_fs'],
+    cos_psi_rs=spar_kin['cos_psi_rs'],
+    kappa_fs=spar_kin['kappa_fs'],
+    kappa_rs=spar_kin['kappa_rs'],
 )
 
 # Beam material (Aluminum: E = 69 GPa, G = 26 GPa, density = 2700 kg/m^3)
@@ -2769,8 +2795,18 @@ beam = aframe.Beam(name='wing_spar', mesh=beam_mesh, E=69e9, G=26e9, density=270
 # Fix root node at y=0 (clamped cantilever symmetry boundary condition)
 beam.fix(node=0)
 
-# Compute structural mass (doubled for full wing) and structural center of mass from beam model
-structural_mass = 2.0 * beam.mass
+# Compute structural mass (doubled for full wing, including swept front/rear spar web arc-length delta)
+delta_m_web = compute_swept_web_mass_delta(
+    height=box_height,
+    ttop=ttop_elem,
+    tbot=ttop_elem,
+    tweb=tweb_elem,
+    ds_beam=spar_kin['ds_beam'],
+    ds_fs=spar_kin['ds_fs'],
+    ds_rs=spar_kin['ds_rs'],
+    density=2700.0,
+)
+structural_mass = 2.0 * beam.mass + delta_m_web
 structural_cg = beam.cg
 x_struct = structural_cg[0]
 z_struct = structural_cg[2]
@@ -3128,7 +3164,10 @@ frame.solve()
 beam_displacement = frame.displacement['wing_spar']
 beam_rotation = frame.rotation['wing_spar']
 tip_twist_ss = beam_rotation[-1, 1]
-beam_stress = frame.compute_stress()['wing_spar'] # shape (num_beam_elements, 6)
+beam_stress = frame.compute_stress()['wing_spar'] # shape (num_beam_elements, 8)
+element_loads_ss = beam._recover_loads(frame.U)
+delta_m_rib_kick = beam_cs.compute_kick_rib_mass(element_loads_ss, spar_kin['ds_beam'], density=2700.0)
+W_total = W_total + delta_m_rib_kick * 9.81
 
 # Cross-sectional stress aggregation per element using csdl.maximum with rho=1.0
 elem_max_stress = csdl.maximum(beam_stress, axes=(1,), rho=1.0) # shape (num_beam_elements,)

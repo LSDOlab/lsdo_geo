@@ -34,6 +34,7 @@ def build_stall_closure_topology(
     num_ffd_stations: int,
     scale_factor: float = 1.0,
     b_tip_ref: float | None = None,
+    num_drag_strips: int = 100,
     y_drag_centers: np.ndarray | None = None,
 ) -> Dict[str, Any]:
     """Construct static topology and mapping matrices for stall closure.
@@ -52,6 +53,10 @@ def build_stall_closure_topology(
         Wing scale factor.
     b_tip_ref : float, optional
         Reference wing tip y-coordinate.
+    num_drag_strips : int
+        Number of spanwise drag strips (default 100) forwarded to Stratford/IBL topology.
+    y_drag_centers : np.ndarray, optional
+        Precomputed spanwise drag strip centers forwarded to Stratford/IBL topology.
 
     Returns
     -------
@@ -64,6 +69,8 @@ def build_stall_closure_topology(
         num_ffd_stations=num_ffd_stations,
         scale_factor=scale_factor,
         b_tip_ref=b_tip_ref,
+        num_drag_strips=num_drag_strips,
+        y_drag_centers=y_drag_centers,
     )
 
     num_mesh_stations = stratford_topo['num_mesh_stations']
@@ -100,42 +107,6 @@ def build_stall_closure_topology(
         if panel_idx < num_right_panels:
             M_scatter_right[panel_idx, col_i] = 1.0
 
-    # Static mapping from refined drag strips (default 100) to mesh stations
-    # Ensures local t/c and area are interpolated consistently onto station_span_y.
-    if y_drag_centers is None:
-        n_drag = 100
-        b_tip_drag = float(b_tip_ref) if b_tip_ref is not None else float(np.max(station_span_y))
-        eta_drag = np.sin(0.5 * np.pi * np.linspace(0.0, 1.0, n_drag + 1))
-        y_drag_span = eta_drag * b_tip_drag
-        y_drag_centers_arr = 0.5 * (y_drag_span[:-1] + y_drag_span[1:])
-    else:
-        y_drag_centers_arr = np.asarray(y_drag_centers, dtype=float)
-        n_drag = len(y_drag_centers_arr)
-
-    M_drag_to_mesh = np.zeros((num_mesh_stations, n_drag))
-    M_area_drag_to_mesh = np.zeros((num_mesh_stations, n_drag))
-    for i, ym in enumerate(station_span_y):
-        if ym <= y_drag_centers_arr[0]:
-            M_drag_to_mesh[i, 0] = 1.0
-        elif ym >= y_drag_centers_arr[-1]:
-            M_drag_to_mesh[i, -1] = 1.0
-        else:
-            k = int(np.searchsorted(y_drag_centers_arr, ym) - 1)
-            t = (ym - y_drag_centers_arr[k]) / (y_drag_centers_arr[k + 1] - y_drag_centers_arr[k])
-            M_drag_to_mesh[i, k] = 1.0 - t
-            M_drag_to_mesh[i, k + 1] = t
-
-    for k, yd in enumerate(y_drag_centers_arr):
-        if yd <= station_span_y[0]:
-            M_area_drag_to_mesh[0, k] = 1.0
-        elif yd >= station_span_y[-1]:
-            M_area_drag_to_mesh[-1, k] = 1.0
-        else:
-            i = int(np.searchsorted(station_span_y, yd) - 1)
-            t = (yd - station_span_y[i]) / (station_span_y[i + 1] - station_span_y[i])
-            M_area_drag_to_mesh[i, k] = 1.0 - t
-            M_area_drag_to_mesh[i + 1, k] = t
-
     return {
         'stratford_topology': stratford_topo,
         'num_mesh_stations': num_mesh_stations,
@@ -143,8 +114,6 @@ def build_stall_closure_topology(
         'total_quads': total_quads,
         'M_wake': M_wake,
         'M_scatter_right': M_scatter_right,
-        'M_drag_to_mesh': M_drag_to_mesh,
-        'M_area_drag_to_mesh': M_area_drag_to_mesh,
         'station_span_y': station_span_y,
     }
 
