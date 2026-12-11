@@ -27,7 +27,7 @@ Korn-Lock correlation:
 
 from __future__ import annotations
 
-from typing import Union, Tuple
+from typing import Sequence, Tuple, Union
 import numpy as np
 import csdl_alpha as csdl
 
@@ -41,6 +41,41 @@ EPS_CL = 1.0e-5                        # Floor for differentiable absolute value
 EPS_GEOM = 1.0e-8                      # Numerical floor for geometry denominators
 EPS_GAP = 1.0e-12                      # Numerical floor for differentiable Euclidean gap distance
 RHO_MAX_TC = 50.0                      # CSDL smooth maximum aggregation sharpness
+
+# Normalized 3-point Gauss-Legendre quadrature on [-1, +1] (exact through degree 5)
+GAUSS_LEGENDRE_3_NODES: Tuple[float, ...] = (
+    -float(np.sqrt(3.0 / 5.0)),
+    0.0,
+    float(np.sqrt(3.0 / 5.0)),
+)
+GAUSS_LEGENDRE_3_WEIGHTS: Tuple[float, ...] = (
+    5.0 / 18.0,
+    8.0 / 18.0,
+    5.0 / 18.0,
+)
+DEFAULT_MACH_QUADRATURE_DELTA = 0.025
+
+
+def make_gauss_legendre_mach_quadrature(
+    delta_m: float = DEFAULT_MACH_QUADRATURE_DELTA,
+) -> Tuple[Tuple[float, ...], Tuple[float, ...]]:
+    """Return 3-point Gauss-Legendre Mach offsets and weights on [-delta_m, +delta_m].
+
+    Parameters
+    ----------
+    delta_m : float
+        Half-width of uniform transonic operational Mach interval [M - delta_m, M + delta_m].
+        Passing ``0.0`` returns the single-point stencil ``((0.0,), (1.0,))``.
+    """
+    delta_m_f = float(delta_m)
+    if delta_m_f < 0.0:
+        raise ValueError(f"delta_m must be non-negative, got {delta_m_f}")
+    if delta_m_f == 0.0:
+        return (0.0,), (1.0,)
+    return (
+        tuple(delta_m_f * xi for xi in GAUSS_LEGENDRE_3_NODES),
+        GAUSS_LEGENDRE_3_WEIGHTS,
+    )
 
 
 def setup_strip_projection_points(
@@ -390,6 +425,8 @@ def evaluate_wave_drag_karman_tsien_rh(
     beta_p: float = 50.0,
     gamma: float = 1.4,
     delta_s_max: float = 1.0,
+    mach_quadrature_offsets: Union[Sequence[float], np.ndarray, None] = None,
+    mach_quadrature_weights: Union[Sequence[float], np.ndarray, None] = None,
 ) -> dict:
     """Evaluate Karman-Tsien + Surface-Integrated Rankine-Hugoniot wave drag.
 
@@ -429,21 +466,51 @@ def evaluate_wave_drag_karman_tsien_rh(
         Buffet-onset normal Mach number threshold (default: 1.30).
     rho_strip_max : float
         CSDL smooth maximum sharpness for per-strip peak Mach aggregation (default: 20.0).
+    mach_quadrature_offsets : sequence of float, optional
+        Offsets delta_M added to ``mach_node`` for multipoint Mach quadrature
+        (reusing ``cp0`` with zero extra aerodynamic linear solves). Must be paired
+        with ``mach_quadrature_weights``. If None, evaluates single-point at ``mach_node``.
+    mach_quadrature_weights : sequence of float, optional
+        Non-negative quadrature weights summing to 1.0 matching ``mach_quadrature_offsets``.
 
     Returns
     -------
     dict
         Dictionary containing CSDL variables with exact parity to Korn-Lock outputs:
-        - 'CD_wave': integrated full-wing wave drag coefficient
+        - 'CD_wave': integrated full-wing wave drag coefficient (quadrature expectation)
         - 'D_wave': integrated wave drag force [N]
         - 'cd_wave_strip': sectional wave drag coefficients on 100 drag strips (shape: (num_drag_strips,))
-        - 'M_dd': effective drag divergence Mach numbers (shape: (num_drag_strips,))
-        - 'M_crit': effective critical Mach numbers (shape: (num_drag_strips,))
-        - 'delta_M': M - M_crit (shape: (num_drag_strips,))
+        - 'M_dd': effective drag divergence Mach numbers at nominal ``mach_node`` (shape: (num_drag_strips,))
+        - 'M_crit': effective critical Mach numbers at nominal ``mach_node`` (shape: (num_drag_strips,))
+        - 'delta_M': M - M_crit at nominal ``mach_node`` (shape: (num_drag_strips,))
         - 'delta_M_eff': scaled softplus of delta_M (shape: (num_drag_strips,))
-        - 'strip_M_n_max': peak normal Mach number per drag strip (shape: (num_drag_strips,))
+        - 'strip_M_n_max': peak normal Mach number per drag strip at nominal ``mach_node`` (shape: (num_drag_strips,))
+        - 'CD_wave_quad_points': CD_wave evaluated at each quadrature Mach point (shape: (num_quad,))
         - 'abs_cl': None (placeholder for interface compatibility)
     """
+    if (mach_quadrature_offsets is None) != (mach_quadrature_weights is None):
+        raise ValueError(
+            "mach_quadrature_offsets and mach_quadrature_weights must both be provided or both be None."
+        )
+    if mach_quadrature_offsets is None:
+        quad_offsets: Tuple[float, ...] = (0.0,)
+        quad_weights: Tuple[float, ...] = (1.0,)
+    else:
+        quad_offsets = tuple(float(x) for x in np.asarray(mach_quadrature_offsets, dtype=float).ravel())
+        quad_weights = tuple(float(w) for w in np.asarray(mach_quadrature_weights, dtype=float).ravel())
+        if len(quad_offsets) == 0:
+            raise ValueError("mach_quadrature_offsets must be non-empty.")
+        if len(quad_offsets) != len(quad_weights):
+            raise ValueError(
+                f"mach_quadrature_offsets length ({len(quad_offsets)}) must match "
+                f"mach_quadrature_weights length ({len(quad_weights)})."
+            )
+        if any(w < 0.0 for w in quad_weights):
+            raise ValueError(f"mach_quadrature_weights must be non-negative, got {quad_weights}.")
+        w_sum = sum(quad_weights)
+        if not np.isclose(w_sum, 1.0, atol=1e-6):
+            raise ValueError(f"mach_quadrature_weights must sum to 1.0, got {w_sum} ({quad_weights}).")
+
     # 1. Recover incompressible Cp0 cleanly before sweep-normal transformation
     if cp_incomp_right is not None:
         cp0 = cp_incomp_right
@@ -457,57 +524,76 @@ def evaluate_wave_drag_karman_tsien_rh(
     M_drag_to_panel = wave_panel_mapping['M_drag_to_panel']
     sweep_panel = csdl.matvec(csdl.Variable(value=M_drag_to_panel), strip_sweep_halfchord)
     cos_sw = csdl.cos(sweep_panel)
+    cos_sw_sq = cos_sw ** 2 + 1e-12
+    cp0_ref = (cp0 / cos_sw_sq) if swept_kt else cp0
 
-    # 3. Simple-sweep normal-plane Karman-Tsien + isentropic M_n^2
-    gm1 = gamma - 1.0
-    if swept_kt:
-        cos_sw_sq = cos_sw ** 2 + 1e-12
-        m_ref = mach_node * cos_sw
-        beta_ref = csdl.sqrt(1.0 - m_ref**2 + 1e-12)
-        cp0_ref = cp0 / cos_sw_sq
-    else:
-        m_ref = mach_node
-        beta_ref = csdl.sqrt(1.0 - m_ref**2 + 1e-12)
-        cp0_ref = cp0
-
-    d_kt = beta_ref + (m_ref**2 / (2.0 * (1.0 + beta_ref))) * cp0_ref
-    d_kt_safe = d_min + (1.0 / beta_d) * csdl.softplus(beta_d * (d_kt - d_min))
-    cp_kt = cp0_ref / d_kt_safe
-
-    p_ratio = 1.0 + 0.5 * gamma * (m_ref**2) * cp_kt
-    p_ratio_safe = p_min + (1.0 / beta_p) * csdl.softplus(beta_p * (p_ratio - p_min))
-
-    M_ref_loc_sq = (2.0 / gm1) * ((1.0 + 0.5 * gm1 * m_ref**2) * (p_ratio_safe ** (-gm1 / gamma)) - 1.0)
-    M_n_sq = M_ref_loc_sq if swept_kt else M_ref_loc_sq * (cos_sw ** 2)
-
-    # 7. Differentiable normal Mach number squared with smooth supersonic activation
-    delta_s = (1.0 / beta_s) * csdl.softplus(beta_s * (M_n_sq - 1.0))
-    M_eff_sq = 1.0 + delta_s
-
-    # 8. Exact Rankine-Hugoniot normal-shock entropy jump with thermodynamic scaling
-    # Oswatitsch's theorem integrates entropy generation flux across the vertical shock wave:
-    # D_wave = \iint p_inf * (Delta_s / R) * cos(Lambda) dA_shock
-    # Dividing by q_inf * S_ref introduces the exact thermodynamic ratio p_inf / q_inf = 2 / (gamma * M_inf^2).
-    # The transonic shock similitude parameter k_shock relates 3D shock height to surface footprint.
-    # Across a normal shock in a calorically perfect gas:
-    #   p2/p1 = (2*gamma*M_n^2 - (gamma - 1)) / (gamma + 1)
-    #   rho2/rho1 = (gamma + 1)*M_n^2 / ((gamma - 1)*M_n^2 + 2)
-    #   Delta_s / R = (1 / (gamma - 1)) * [ ln(p2/p1) - gamma * ln(rho2/rho1) ]
-    # In the weak-shock limit (M_n -> 1^+), the Taylor expansion of Delta_s/R is identically
-    # (2*gamma / (3*(gamma+1)^2)) * (M_n^2 - 1)^3.
-    # For moderate and strong shocks, exact Rankine-Hugoniot physics naturally prevents non-physical
-    # cubic blowup while maintaining a strictly positive, non-vanishing recovery gradient (no zero-derivative plateau).
-    p2_p1 = (2.0 * gamma * M_eff_sq - (gamma - 1.0)) / (gamma + 1.0)
-    rho2_rho1 = ((gamma + 1.0) * M_eff_sq) / ((gamma - 1.0) * M_eff_sq + 2.0)
-    delta_s_over_R = (1.0 / (gamma - 1.0)) * (csdl.log(p2_p1) - gamma * csdl.log(rho2_rho1))
-
-    p_inf_over_q_inf = 2.0 / (gamma * (mach_node**2 + 1e-12))
-    dcd_w = c_cal * p_inf_over_q_inf * k_shock * delta_s_over_R * cos_sw
     if panel_mask is not None:
         panel_area_eff = panel_area_right * panel_mask
     else:
         panel_area_eff = panel_area_right
+
+    # 3-8. Simple-sweep normal-plane Karman-Tsien + isentropic M_n^2 + exact RH entropy jump
+    gm1 = gamma - 1.0
+
+    def _eval_mach_point(mach_q: Union[float, csdl.Variable]):
+        m_ref = mach_q * cos_sw if swept_kt else mach_q
+        beta_sq_raw = 1.0 - m_ref**2
+        beta_sq_safe = 1e-3 + (1.0 / 100.0) * csdl.softplus(100.0 * (beta_sq_raw - 1e-3))
+        beta_ref = csdl.sqrt(beta_sq_safe + 1e-12)
+
+        d_kt = beta_ref + (m_ref**2 / (2.0 * (1.0 + beta_ref))) * cp0_ref
+        d_kt_safe = d_min + (1.0 / beta_d) * csdl.softplus(beta_d * (d_kt - d_min))
+        cp_kt = cp0_ref / d_kt_safe
+
+        p_ratio = 1.0 + 0.5 * gamma * (m_ref**2) * cp_kt
+        p_ratio_safe = p_min + (1.0 / beta_p) * csdl.softplus(beta_p * (p_ratio - p_min))
+
+        M_ref_loc_sq = (2.0 / gm1) * ((1.0 + 0.5 * gm1 * m_ref**2) * (p_ratio_safe ** (-gm1 / gamma)) - 1.0)
+        M_n_sq_q = M_ref_loc_sq if swept_kt else M_ref_loc_sq * (cos_sw ** 2)
+
+        # Differentiable normal Mach number squared with smooth supersonic activation
+        delta_s_q = (1.0 / beta_s) * csdl.softplus(beta_s * (M_n_sq_q - 1.0))
+        M_eff_sq_q = 1.0 + delta_s_q
+
+        # Exact Rankine-Hugoniot normal-shock entropy jump with thermodynamic scaling
+        # Oswatitsch's theorem integrates entropy generation flux across the vertical shock wave:
+        # D_wave = \iint p_inf * (Delta_s / R) * cos(Lambda) dA_shock
+        # Dividing by q_inf * S_ref introduces the exact thermodynamic ratio p_inf / q_inf = 2 / (gamma * M_inf^2).
+        # The transonic shock similitude parameter k_shock relates 3D shock height to surface footprint.
+        p2_p1_q = (2.0 * gamma * M_eff_sq_q - (gamma - 1.0)) / (gamma + 1.0)
+        rho2_rho1_q = ((gamma + 1.0) * M_eff_sq_q) / ((gamma - 1.0) * M_eff_sq_q + 2.0)
+        delta_s_over_R_q = (1.0 / (gamma - 1.0)) * (csdl.log(p2_p1_q) - gamma * csdl.log(rho2_rho1_q))
+
+        p_inf_over_q_inf_q = 2.0 / (gamma * (mach_q**2 + 1e-12))
+        dcd_w_q = c_cal * p_inf_over_q_inf_q * k_shock * delta_s_over_R_q * cos_sw
+        return dcd_w_q, M_n_sq_q
+
+    dcd_w = None
+    M_n_sq_nom = None
+    cd_wave_quad_list = []
+    for off_k, wt_k in zip(quad_offsets, quad_weights):
+        mach_k = mach_node if off_k == 0.0 else (mach_node + off_k)
+        dcd_w_k, m_n_sq_k = _eval_mach_point(mach_k)
+        cd_wave_k = 2.0 * csdl.sum(dcd_w_k * panel_area_eff) / planform_area
+        cd_wave_quad_list.append(cd_wave_k)
+        if abs(off_k) < 1e-12 and M_n_sq_nom is None:
+            M_n_sq_nom = m_n_sq_k
+        if wt_k > 0.0:
+            term = wt_k * dcd_w_k
+            dcd_w = term if dcd_w is None else (dcd_w + term)
+
+    if dcd_w is None:
+        dcd_w = 0.0 * cp0_ref
+    if M_n_sq_nom is None:
+        _, M_n_sq_nom = _eval_mach_point(mach_node)
+
+    M_n_sq = M_n_sq_nom
     panel_dw_area = dcd_w * panel_area_eff  # [m^2] wave drag area per panel
+    CD_wave_quad_points = (
+        csdl.reshape(cd_wave_quad_list[0], (1,))
+        if len(cd_wave_quad_list) == 1
+        else csdl.concatenate([csdl.reshape(v, (1,)) for v in cd_wave_quad_list])
+    )
 
     # 9. Global full-wing wave drag (factor of 2 for symmetry)
     CD_wave = 2.0 * csdl.sum(panel_dw_area) / planform_area
@@ -551,6 +637,7 @@ def evaluate_wave_drag_karman_tsien_rh(
         'delta_M': delta_m,
         'delta_M_eff': delta_m_eff,
         'strip_M_n_max': strip_M_n_max,
+        'CD_wave_quad_points': CD_wave_quad_points,
         'abs_cl': None,
     }
 

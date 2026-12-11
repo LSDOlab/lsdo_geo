@@ -303,3 +303,114 @@ def test_ibl_integrating_factor_strong_favorable_gradient():
     assert 1.2 < h_new < 2.0, f"Unexpected physical H_max: {h_new}"
     assert h_pg < 2.1, f"Integrating factor failed to stabilize steep step: H_max={h_pg}"
     assert 0.002 < cd_new < 0.015
+
+
+def test_roughness_form_factor_3d_slope_crossflow_and_fd():
+    """Verify Changes 2, 3, 4, 8a: roughness cutoff, Torenbeek FF floor, 3D wall slope, crossflow, and JAX AD vs FD."""
+    import meshio
+
+    repo_root = Path(__file__).resolve().parents[4]
+    geom_dir = repo_root / "examples" / "example_geometries" / "rectangular_wing"
+    if not geom_dir.exists():
+        geom_dir = repo_root / "examples" / "example_geometries"
+    mesh = meshio.read(geom_dir / "rectangular_wing_naca0012_10ar.msh")
+    # Large centerbody chord (scale=25.0 -> c=25 m, Re~150M > Re_cutoff) + tiny tip guard
+    topo = build_ibl_mesh_topology(mesh.points, mesh.cells_dict, scale_factor=25.0)
+    pts = mesh.points * 25.0
+    centers = pts[mesh.cells_dict['quad']].mean(axis=1)
+    n_quads = len(centers)
+    n_st = topo['num_stations']
+
+    # Synthetic attached pressure with mild positive TE (+0.25) that tries to undercut flat-plate drag
+    cp0_arr = np.zeros(n_quads)
+    for st in range(n_st):
+        u_idx = topo['upper_indices'][st]
+        l_idx = topo['lower_indices'][st]
+        cp0_arr[u_idx] = np.linspace(-0.35, 0.25, 20)
+        cp0_arr[l_idx] = np.linspace(-0.20, 0.25, 20)
+
+    # Panel normals/areas: zero spanwise tilt initially; tilted 45 deg wall for 3D check
+    normals_flat = np.tile(np.array([0.0, 0.0, 1.0]), (n_quads, 1))
+    normals_tilted = np.tile(np.array([0.0, 1.0 / np.sqrt(2.0), 1.0 / np.sqrt(2.0)]), (n_quads, 1))
+    areas_arr = np.ones(n_quads)
+    tc_arr = np.full(n_st, 0.15)
+    cos_unswept = np.ones(n_st)
+    cos_swept60 = np.full(n_st, np.cos(np.radians(60.0)))
+
+    def eval_case(ks, st_tc, cos_sw, p_norm, p_area):
+        rec = csdl.Recorder()
+        rec.start()
+        cp0_v = csdl.Variable(value=cp0_arr)
+        tc_v = csdl.Variable(value=st_tc) if st_tc is not None else None
+        cos_v = csdl.Variable(value=cos_sw) if cos_sw is not None else None
+        pn_v = csdl.Variable(value=p_norm) if p_norm is not None else None
+        pa_v = csdl.Variable(value=p_area) if p_area is not None else None
+        res = evaluate_bwb_viscous_ibl(
+            cp_node0=cp0_v,
+            dynamic_panel_centers=csdl.Variable(value=centers),
+            topology=topo,
+            v_cruise=csdl.Variable(value=250.0),
+            rho_cruise=csdl.Variable(value=0.41),
+            mu_air=csdl.Variable(value=1.4e-5),
+            q_inf=csdl.Variable(value=0.5 * 0.41 * 250.0 ** 2),
+            strip_area=csdl.Variable(value=np.full(100, 10.0)),
+            total_strip_area=csdl.Variable(value=1000.0),
+            cp_incomp_node0=cp0_v,
+            station_tc=tc_v,
+            cos_sweep_stations=cos_v,
+            panel_normals=pn_v,
+            panel_areas=pa_v,
+            k_s_roughness=ks,
+            k_cf_crossflow=0.20,
+        )
+        rec.stop()
+        inps = [v for v in [cp0_v, tc_v, cos_v, pn_v] if v is not None]
+        outs = [res['D_viscous'], res['CD_ibl_section'], res['lambda_3d'], res['phi_crossflow'], res['Re_eff'], res['H_max_ibl']]
+        sim = csdl.experimental.JaxSimulator(recorder=rec, additional_inputs=inps, additional_outputs=outs, gpu=False)
+        sim.run()
+        return sim, inps, res
+
+    # 1. Baseline smooth without FF / 3D / crossflow
+    sim_sm, _, res_sm = eval_case(0.0, None, None, None, None)
+    cd_sm = float(np.mean(sim_sm[res_sm['CD_ibl_section']]))
+    # Tip H_0 must remain 1.4 even when Re_eff/theta_0 is small
+    assert float(np.asarray(sim_sm[res_sm['H_max_ibl']]).item()) < 2.1
+
+    # 2. Roughness ks=4e-5 caps Re_eff < 150M and raises drag
+    sim_rg, _, res_rg = eval_case(4.0e-5, None, None, None, None)
+    cd_rg = float(np.mean(sim_rg[res_rg['CD_ibl_section']]))
+    re_eff_rg = float(np.mean(sim_rg[res_rg['Re_eff']]))
+    assert re_eff_rg < 8.0e7
+    assert cd_rg > cd_sm
+
+    # 3. Torenbeek FF floor (15% t/c) raises drag above rough flat-plate + prevents +0.25 Cp_TE undercutting
+    sim_ff, _, res_ff = eval_case(4.0e-5, tc_arr, cos_unswept, normals_flat, areas_arr)
+    cd_ff = float(np.mean(sim_ff[res_ff['CD_ibl_section']]))
+    lam_flat = float(np.mean(sim_ff[res_ff['lambda_3d']]))
+    phi_0 = float(np.mean(sim_ff[res_ff['phi_crossflow']]))
+    assert lam_flat == pytest.approx(1.0, abs=1e-3)
+    assert phi_0 == pytest.approx(1.0, abs=5e-4)
+    assert cd_ff > cd_rg
+
+    # 4. 3D tilted wall (ny = 1/sqrt(2)) -> lambda_3d ~ sqrt(2); 60 deg sweep -> phi_cf = 1 + 0.20 * 0.75 = 1.15
+    sim_3d, inps_3d, res_3d = eval_case(4.0e-5, tc_arr, cos_swept60, normals_tilted, areas_arr)
+    lam_tilt = float(np.mean(sim_3d[res_3d['lambda_3d']]))
+    phi_60 = float(np.mean(sim_3d[res_3d['phi_crossflow']]))
+    assert lam_tilt == pytest.approx(np.sqrt(2.0), rel=1e-3)
+    assert phi_60 == pytest.approx(1.15, rel=1e-5)
+
+    # 5. JAX analytical derivative check vs centered FD wrt tc, cos_sweep, and panel_normals
+    totals = sim_3d.compute_totals()
+    d_var = res_3d['D_viscous']
+    for wrt_var, perturbation in zip(inps_3d[1:], [np.ones(n_st) * 1e-5, np.ones(n_st) * 1e-5, np.tile(np.array([0.0, 1e-5, 0.0]), (n_quads, 1))]):
+        base = np.asarray(sim_3d[wrt_var]).copy()
+        sim_3d[wrt_var] = base + perturbation
+        sim_3d.run()
+        dp = float(np.asarray(sim_3d[d_var]).item())
+        sim_3d[wrt_var] = base - perturbation
+        sim_3d.run()
+        dm = float(np.asarray(sim_3d[d_var]).item())
+        sim_3d[wrt_var] = base
+        fd_dir = (dp - dm) / 2.0
+        ad_dir = float(np.sum(np.asarray(totals[(d_var, wrt_var)]) * perturbation.reshape(-1)))
+        assert ad_dir == pytest.approx(fd_dir, rel=1e-4), f"AD vs FD mismatch for {wrt_var}: {ad_dir} vs {fd_dir}"

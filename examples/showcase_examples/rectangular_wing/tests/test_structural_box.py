@@ -323,4 +323,152 @@ def test_compute_swept_box_width_projection_and_derivatives():
     assert ad == pytest.approx(fd, rel=1e-4)
 
 
+def test_swept_spar_kinematics_parallel_and_wavy():
+    """Verify parallel spars incur zero penalty while symmetric chord waves incur mass & stress."""
+    from physics_models.structural_box import compute_swept_spar_kinematics, compute_swept_web_mass_delta
+
+    n_nodes = 11
+    y = np.linspace(0.0, 20.0, n_nodes)
+    c_flat = np.full(n_nodes, 6.0)
+    c_wavy = 6.0 + 2.5 * np.sin(2.0 * np.pi * y / 20.0)
+
+    def _eval_case(chords_arr):
+        rec = csdl.Recorder()
+        rec.start()
+        le_np = np.column_stack([-0.375 * chords_arr, y, np.zeros(n_nodes)])
+        te_np = np.column_stack([0.625 * chords_arr, y, np.zeros(n_nodes)])
+        bm_np = np.column_stack([np.zeros(n_nodes), y, np.zeros(n_nodes)])
+        le_v = csdl.Variable(value=le_np)
+        te_v = csdl.Variable(value=te_np)
+        bm_v = csdl.Variable(value=bm_np)
+        c_elem = csdl.Variable(value=0.5 * (chords_arr[:-1] + chords_arr[1:]))
+        w_v = compute_swept_box_width(c_elem, bm_v, 0.45)
+        h_v = csdl.Variable(value=np.full(n_nodes - 1, 0.6))
+        tt_v = csdl.Variable(value=np.full(n_nodes - 1, 0.015))
+        tw_v = csdl.Variable(value=np.full(n_nodes - 1, 0.010))
+
+        kin = compute_swept_spar_kinematics(bm_v, le_v, te_v)
+        dm_web = compute_swept_web_mass_delta(h_v, tt_v, tt_v, tw_v, kin['ds_beam'], kin['ds_fs'], kin['ds_rs'])
+        box = BredtCSBox(
+            ttop=tt_v, tbot=tt_v, tweb=tw_v, height=h_v, width=w_v,
+            include_buckling=True,
+            cos_psi_fs=kin['cos_psi_fs'], cos_psi_rs=kin['cos_psi_rs'],
+            kappa_fs=kin['kappa_fs'], kappa_rs=kin['kappa_rs'],
+        )
+        loads_np = np.zeros((n_nodes - 1, 12))
+        loads_np[:, 4] = 1.0e6
+        loads_np[:, 10] = -1.0e6
+        loads_np[:, 2] = 1.0e5
+        loads_np[:, 8] = -1.0e5
+        loads_v = csdl.Variable(value=loads_np)
+        stress_v = box.stress(loads_v)
+        dm_rib = box.compute_kick_rib_mass(loads_v, kin['ds_beam'])
+        rec.stop()
+
+        sim = csdl.experimental.JaxSimulator(
+            recorder=rec,
+            additional_inputs=[le_v, te_v, bm_v],
+            additional_outputs=[kin['cos_psi_fs'], kin['cos_psi_rs'], kin['kappa_fs'], dm_web, dm_rib, stress_v],
+            gpu=False,
+        )
+        sim.run()
+        return {
+            'cos_fs': np.asarray(sim[kin['cos_psi_fs']]),
+            'cos_rs': np.asarray(sim[kin['cos_psi_rs']]),
+            'kappa_fs': np.asarray(sim[kin['kappa_fs']]),
+            'dm_web': float(sim[dm_web][0]),
+            'dm_rib': float(sim[dm_rib][0]),
+            'stress': np.asarray(sim[stress_v]),
+        }
+
+    flat = _eval_case(c_flat)
+    wavy = _eval_case(c_wavy)
+
+    np.testing.assert_allclose(flat['cos_fs'], 1.0, atol=1e-6)
+    np.testing.assert_allclose(flat['cos_rs'], 1.0, atol=1e-6)
+    assert flat['dm_web'] == pytest.approx(0.0, abs=1e-6)
+    assert flat['dm_rib'] == pytest.approx(0.0, abs=1e-3)
+
+    assert np.min(wavy['cos_fs']) < 0.99
+    assert np.min(wavy['cos_rs']) < 0.99
+    assert wavy['dm_web'] > 1.0
+    assert wavy['dm_rib'] > 10.0
+    assert np.max(wavy['stress']) > np.max(flat['stress']) * 1.05
+
+
+def test_swept_spar_mesh_refinement_and_derivatives():
+    """Verify mesh-count convergence (15->29->43) and FD-accurate derivatives."""
+    from physics_models.structural_box import compute_swept_spar_kinematics, compute_swept_web_mass_delta
+
+    def _run_curved(n_nodes: int, with_fd: bool = False):
+        y = np.linspace(0.0, 25.0, n_nodes)
+        chords = 10.0 - 4.0 * (y / 25.0) + 1.5 * np.sin(np.pi * y / 25.0)
+        le_np = np.column_stack([-0.375 * chords + 0.1 * y, y, np.zeros(n_nodes)])
+        te_np = np.column_stack([0.625 * chords + 0.1 * y, y, np.zeros(n_nodes)])
+        bm_np = np.column_stack([0.1 * y, y, np.zeros(n_nodes)])
+
+        rec = csdl.Recorder()
+        rec.start()
+        le_v = csdl.Variable(value=le_np)
+        te_v = csdl.Variable(value=te_np)
+        bm_v = csdl.Variable(value=bm_np)
+        c_elem = csdl.Variable(value=0.5 * (chords[:-1] + chords[1:]))
+        w_v = compute_swept_box_width(c_elem, bm_v, 0.45)
+        h_v = csdl.Variable(value=np.full(n_nodes - 1, 0.7))
+        tt_v = csdl.Variable(value=np.full(n_nodes - 1, 0.015))
+        tw_v = csdl.Variable(value=np.full(n_nodes - 1, 0.010))
+
+        kin = compute_swept_spar_kinematics(bm_v, le_v, te_v)
+        dm_web = compute_swept_web_mass_delta(h_v, tt_v, tt_v, tw_v, kin['ds_beam'], kin['ds_fs'], kin['ds_rs'])
+        box = BredtCSBox(
+            ttop=tt_v, tbot=tt_v, tweb=tw_v, height=h_v, width=w_v,
+            include_buckling=True,
+            cos_psi_fs=kin['cos_psi_fs'], cos_psi_rs=kin['cos_psi_rs'],
+            kappa_fs=kin['kappa_fs'], kappa_rs=kin['kappa_rs'],
+        )
+        loads_np = np.zeros((n_nodes - 1, 12))
+        loads_np[:, 4] = 2.0e6
+        loads_np[:, 10] = -2.0e6
+        loads_v = csdl.Variable(value=loads_np)
+        stress_v = box.stress(loads_v)
+        max_stress = csdl.maximum(stress_v, axes=(0, 1), rho=5.0)
+        dm_rib = box.compute_kick_rib_mass(loads_v, kin['ds_beam'])
+        rec.stop()
+
+        sim = csdl.experimental.JaxSimulator(
+            recorder=rec,
+            additional_inputs=[le_v, te_v],
+            additional_outputs=[dm_web, dm_rib, max_stress],
+            gpu=False,
+        )
+        sim.run()
+        out = (float(sim[dm_web][0]), float(sim[dm_rib][0]), float(sim[max_stress][0]))
+        if not with_fd:
+            return out
+
+        totals = sim.compute_totals()
+        eps = 1e-5
+        for idx in [(4, 0), (7, 0)]:
+            le_p = le_np.copy(); le_p[idx] += eps
+            sim[le_v] = le_p; sim.run()
+            r_p = float(sim[dm_rib][0]); w_p = float(sim[dm_web][0])
+            le_m = le_np.copy(); le_m[idx] -= eps
+            sim[le_v] = le_m; sim.run()
+            r_m = float(sim[dm_rib][0]); w_m = float(sim[dm_web][0])
+            flat_idx = idx[0] * 3 + idx[1]
+            assert float(totals[(dm_rib, le_v)][0, flat_idx]) == pytest.approx((r_p - r_m) / (2.0 * eps), rel=1e-3)
+            assert float(totals[(dm_web, le_v)][0, flat_idx]) == pytest.approx((w_p - w_m) / (2.0 * eps), rel=1e-3)
+        return out
+
+    w15, r15, s15 = _run_curved(15)
+    w29, r29, s29 = _run_curved(29)
+    w43, r43, s43 = _run_curved(43)
+
+    assert abs(w43 - w29) < abs(w29 - w15)
+    assert abs(r43 - r29) < abs(r29 - r15)
+    assert abs(s43 - s29) < abs(s29 - s15)
+    _run_curved(15, with_fd=True)
+
+
+
 
