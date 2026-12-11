@@ -15,6 +15,7 @@ from physics_models.wave_drag import (
     evaluate_wave_drag,
     build_panel_strip_wave_mapping,
     evaluate_wave_drag_karman_tsien_rh,
+    make_gauss_legendre_mach_quadrature,
 )
 
 
@@ -374,3 +375,156 @@ def test_karman_tsien_rh_swept_plane_consistency():
     _, mn_55_spike_swept = eval_mode(55.0, True, cp0_spike)
     _, mn_55_spike_iso = eval_mode(55.0, False, cp0_spike)
     assert mn_55_spike_swept > mn_55_spike_iso
+
+
+def test_gauss_legendre_mach_quadrature_helper():
+    """Verify Gauss-Legendre 3-point Mach quadrature exactness up to degree 5 and validation."""
+    off0, w0 = make_gauss_legendre_mach_quadrature(0.0)
+    assert off0 == (0.0,)
+    assert w0 == (1.0,)
+
+    delta_m = 0.025
+    offsets, weights = make_gauss_legendre_mach_quadrature(delta_m)
+    assert len(offsets) == 3
+    assert sum(weights) == pytest.approx(1.0, abs=1e-15)
+    # Exactness test for all polynomials up to degree 5 on [-delta_m, +delta_m]
+    off_arr = np.asarray(offsets)
+    w_arr = np.asarray(weights)
+    for deg in range(6):
+        quad_int = float(np.sum(w_arr * (off_arr ** deg)))
+        exact_avg = ((delta_m ** (deg + 1) - (-delta_m) ** (deg + 1)) / (deg + 1)) / (2.0 * delta_m)
+        assert quad_int == pytest.approx(exact_avg, abs=1e-15)
+
+    with pytest.raises(ValueError):
+        make_gauss_legendre_mach_quadrature(-0.01)
+
+
+def test_karman_tsien_rh_multipoint_quadrature_and_derivatives():
+    """Verify multipoint Mach quadrature identity, validation, onset sensitivity, and AD vs FD."""
+    num_aero = 2
+    num_panels = 12
+    num_drag = 6
+
+    W_strip = np.zeros((num_aero, num_panels))
+    W_strip[0, :6] = 1.0
+    W_strip[1, 6:] = 1.0
+    y_strip_centers = np.array([0.25, 0.75])
+    y_drag_centers = np.linspace(0.1, 0.9, num_drag)
+    M_interp_drag = np.ones((num_drag, num_aero)) / num_aero
+
+    mapping = build_panel_strip_wave_mapping(
+        W_strip=W_strip,
+        M_interp_drag=M_interp_drag,
+        y_strip_centers=y_strip_centers,
+        y_drag_centers=y_drag_centers,
+    )
+
+    # Suction near single-point cliff onset at M=0.75 (25 deg sweep)
+    cp0_vals = np.array([-0.46, -0.44, -0.38, -0.25, -0.10, 0.10] * 2)
+    areas = np.full(num_panels, 0.25)
+    offsets, weights = make_gauss_legendre_mach_quadrature(0.025)
+
+    def _run_eval(mach_val, cp0_in, sweep_in, q_offsets=None, q_weights=None, with_grad=False):
+        rec = csdl.Recorder()
+        rec.start()
+        cp0_var = csdl.Variable(value=cp0_in)
+        mach_v = float(mach_val)
+        cp_var = csdl.Variable(value=cp0_in / np.sqrt(1.0 - mach_v ** 2))
+        sweep_var = csdl.Variable(value=sweep_in)
+        res = evaluate_wave_drag_karman_tsien_rh(
+            cp_right=cp_var,
+            panel_area_right=csdl.Variable(value=areas),
+            strip_sweep_halfchord=sweep_var,
+            strip_area=csdl.Variable(value=np.full(num_drag, 0.5)),
+            total_strip_area=csdl.Variable(value=np.array([3.0])),
+            mach_node=csdl.Variable(value=np.array([mach_v])),
+            q_node=csdl.Variable(value=np.array([10000.0])),
+            planform_area=csdl.Variable(value=np.array([3.0])),
+            wave_panel_mapping=mapping,
+            M_interp_drag=M_interp_drag,
+            W_strip=W_strip,
+            dy_aero_dyn=csdl.Variable(value=np.array([1.5, 1.5])),
+            local_chord_drag=csdl.Variable(value=np.full(num_drag, 1.0)),
+            cp_incomp_right=cp0_var,
+            swept_kt=True,
+            c_cal=8.5,
+            mach_quadrature_offsets=q_offsets,
+            mach_quadrature_weights=q_weights,
+        )
+        rec.stop()
+        sim = csdl.experimental.JaxSimulator(
+            recorder=rec,
+            additional_inputs=[cp0_var, sweep_var],
+            additional_outputs=[res['CD_wave'], res['D_wave'], res['strip_M_n_max'], res['M_crit'], res['CD_wave_quad_points']],
+            gpu=False,
+        )
+        sim.run()
+        cd_w = float(np.asarray(sim[res['CD_wave']]).item())
+        d_w = float(np.asarray(sim[res['D_wave']]).item())
+        mn = np.asarray(sim[res['strip_M_n_max']]).copy()
+        mc = np.asarray(sim[res['M_crit']]).copy()
+        qp = np.asarray(sim[res['CD_wave_quad_points']]).copy()
+        if not with_grad:
+            return cd_w, d_w, mn, mc, qp
+        totals = sim.compute_totals()
+        return (
+            cd_w,
+            np.asarray(totals[(res['CD_wave'], cp0_var)]).flatten(),
+            np.asarray(totals[(res['CD_wave'], sweep_var)]).flatten(),
+        )
+
+    sweep_base = np.full(num_drag, np.radians(25.0))
+    cd_1pt, _, mn_1pt, mc_1pt, _ = _run_eval(0.75, cp0_vals, sweep_base)
+    cd_gl3, dw_gl3, mn_gl3, mc_gl3, qp_gl3 = _run_eval(0.75, cp0_vals, sweep_base, offsets, weights)
+
+    # Verify quadrature equals weighted sum of independent single-point evaluations
+    indep_cds = [_run_eval(0.75 + off, cp0_vals, sweep_base)[0] for off in offsets]
+    assert np.allclose(qp_gl3, indep_cds, rtol=1e-11, atol=1e-14)
+    assert cd_gl3 == pytest.approx(float(np.dot(weights, indep_cds)), rel=1e-11)
+    assert dw_gl3 == pytest.approx(10000.0 * 3.0 * cd_gl3, rel=1e-11)
+
+    # Nominal peak Mach and Mcrit diagnostics must remain evaluated at M=0.75
+    np.testing.assert_allclose(mn_gl3, mn_1pt, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(mc_gl3, mc_1pt, rtol=1e-12, atol=1e-12)
+
+    # Cliff-hugging check: multipoint integral strongly exceeds single-point knee value
+    assert cd_gl3 > 2.0 * cd_1pt
+
+    # Analytical AD derivatives vs centered finite differences (cp0 and sweep)
+    _, dcd_dcp0_ad, dcd_dsw_ad = _run_eval(0.75, cp0_vals, sweep_base, offsets, weights, with_grad=True)
+    eps = 1e-6
+    for idx in (0, 6):
+        cp_p = cp0_vals.copy(); cp_p[idx] += eps
+        cp_m = cp0_vals.copy(); cp_m[idx] -= eps
+        fd_cp = (_run_eval(0.75, cp_p, sweep_base, offsets, weights)[0] - _run_eval(0.75, cp_m, sweep_base, offsets, weights)[0]) / (2.0 * eps)
+        assert abs(dcd_dcp0_ad[idx] - fd_cp) / (abs(fd_cp) + 1e-12) < 1e-4
+
+    sw_p = sweep_base.copy(); sw_p[0] += eps
+    sw_m = sweep_base.copy(); sw_m[0] -= eps
+    fd_sw = (_run_eval(0.75, cp0_vals, sw_p, offsets, weights)[0] - _run_eval(0.75, cp0_vals, sw_m, offsets, weights)[0]) / (2.0 * eps)
+    assert abs(dcd_dsw_ad[0] - fd_sw) / (abs(fd_sw) + 1e-12) < 1e-4
+    # Positive sweep must reduce multipoint wave drag
+    assert float(np.sum(dcd_dsw_ad)) < 0.0
+
+    # Validation errors on bad quadrature specs
+    rec_bad = csdl.Recorder(); rec_bad.start()
+    with pytest.raises(ValueError):
+        evaluate_wave_drag_karman_tsien_rh(
+            cp_right=csdl.Variable(value=cp0_vals),
+            panel_area_right=csdl.Variable(value=areas),
+            strip_sweep_halfchord=csdl.Variable(value=sweep_base),
+            strip_area=csdl.Variable(value=np.full(num_drag, 0.5)),
+            total_strip_area=csdl.Variable(value=np.array([3.0])),
+            mach_node=0.75,
+            q_node=10000.0,
+            planform_area=csdl.Variable(value=np.array([3.0])),
+            wave_panel_mapping=mapping,
+            M_interp_drag=M_interp_drag,
+            W_strip=W_strip,
+            dy_aero_dyn=csdl.Variable(value=np.array([1.5, 1.5])),
+            local_chord_drag=csdl.Variable(value=np.full(num_drag, 1.0)),
+            cp_incomp_right=csdl.Variable(value=cp0_vals),
+            mach_quadrature_offsets=offsets,
+            mach_quadrature_weights=None,
+        )
+    rec_bad.stop()

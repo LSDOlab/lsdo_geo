@@ -51,6 +51,7 @@ from physics_models.wave_drag import (
     evaluate_wave_drag,
     build_panel_strip_wave_mapping,
     evaluate_wave_drag_karman_tsien_rh,
+    make_gauss_legendre_mach_quadrature,
 )
 from physics_models.structural_box import (
     BredtCSBox,
@@ -243,9 +244,9 @@ enforce_maneuver_attachment_constraint: bool = False
 if 'ENFORCE_MANEUVER_ATTACHMENT_CONSTRAINT' in os.environ:
     enforce_maneuver_attachment_constraint = os.environ.get('ENFORCE_MANEUVER_ATTACHMENT_CONSTRAINT', '1').strip() == '1'
 
-# Optional infinite-yawed normal-plane scaling (Cp / cos^2 Lambda) in turbulent Stratford separation:
-# disabled by default so Stratford and bwb_viscous_ibl evaluate consistently on 3D streamwise panel Cp.
-use_swept_stratford: bool = os.environ.get('USE_SWEPT_STRATFORD', '0').strip().lower() in ('1', 'true', 'yes')
+# Infinite-yawed normal-plane scaling (Cp / cos^2 Lambda) in turbulent Stratford separation:
+# enabled by default to capture swept outer-wing separation & crossflow stall cleanly.
+use_swept_stratford: bool = os.environ.get('USE_SWEPT_STRATFORD', '1').strip().lower() in ('1', 'true', 'yes')
 
 f_attached_ss_min: float = float(os.environ.get('F_ATTACHED_SS_MIN', '0.85'))
 maneuver_attachment_eta_min: float = float(os.environ.get('MANEUVER_ATTACHMENT_ETA_MIN', '0.50'))
@@ -277,6 +278,11 @@ if wave_drag_model not in ('korn_lock', 'karman_tsien_rh'):
 
 # Calibration factor for Karman-Tsien + Rankine-Hugoniot wave drag:
 wave_drag_c_cal: float = float(os.environ.get('WAVE_DRAG_C_CAL', '8.5'))
+
+# Multipoint Mach quadrature half-width on [M_node - delta, M_node + delta] (3-point Gauss-Legendre).
+# Reuses incompressible Cp0 with zero extra VortexAD linear solves; set to 0.0 for single-point nominal Mach.
+wave_drag_mach_delta: float = float(os.environ.get('WAVE_DRAG_MACH_DELTA', '0.025'))
+wave_drag_mach_offsets, wave_drag_mach_weights = make_gauss_legendre_mach_quadrature(wave_drag_mach_delta)
 
 # 8. Scale factor & warm start:
 scale_factor: float = 7.5             # Scale factor (7.5 for 50 m full-scale BWB; 1.0 for wind-tunnel scale)
@@ -890,21 +896,28 @@ if np.any(tip_mask):
 
 y_strip_centers = np.array(y_strip_centers)
 b_tip_initial = float(np.max(Y_panels_right))
-eta_strips = y_strip_centers / b_tip_initial
-# Invariant polar angle theta in [pi/2, pi] corresponding to spanwise coordinate y in [0, b_tip]
-theta_strips = np.pi - np.arccos(eta_strips)
 
-num_fourier_terms = max(16, 2 * num_stations) if num_stations >= 8 else 8
-# Odd harmonics n = 1, 3, 5, ..., 15
-n_fourier_odd = np.arange(1, 2 * num_fourier_terms, 2)
-K_fourier = np.sin(np.outer(n_fourier_odd, theta_strips)) / np.sin(theta_strips)
-T_fourier_panel = K_fourier @ W_strip  # shape (num_fourier_terms, num_right_panels)
-
-# Compute interpolation matrix from aero strip centers to refined drag strip centers
+# Compute strip boundaries first so Fourier basis can be strip-averaged cleanly
 y_aero_c = np.array(y_strip_centers)
 y_mid = 0.5 * (y_aero_c[:-1] + y_aero_c[1:])
 y_aero_bounds = np.concatenate([[0.0], y_mid, [b_tip_initial]])
 dy_aero_init = np.diff(y_aero_bounds)
+
+# Scale odd Fourier harmonics with spanwise mesh resolution (staying well below Nyquist)
+num_fourier_terms = min(max(16, num_strips // 3), 24) if num_strips >= 16 else max(8, num_strips // 2)
+n_fourier_odd = np.arange(1, 2 * num_fourier_terms, 2)
+
+# Strip-averaged Glauert projection K[m, k] = (1/dy_k) * int_{y_k}^{y_{k+1}} sin(n*theta(y))/sin(theta(y)) dy
+# Eliminates midpoint quadrature aliasing and tip-strip 1/sin(theta) amplification on fine spanwise meshes.
+_xi_gl, _w_gl = np.polynomial.legendre.leggauss(20)
+K_fourier = np.zeros((num_fourier_terms, num_strips))
+for _k in range(num_strips):
+    _y_q = 0.5 * (y_aero_bounds[_k] + y_aero_bounds[_k + 1]) + 0.5 * dy_aero_init[_k] * _xi_gl
+    _eta_q = np.clip(_y_q / b_tip_initial, 0.0, 1.0 - 1e-12)
+    _theta_q = np.pi - np.arccos(_eta_q)
+    K_fourier[:, _k] = (np.sin(np.outer(n_fourier_odd, _theta_q)) / np.sin(_theta_q)) @ (0.5 * _w_gl)
+
+T_fourier_panel = K_fourier @ W_strip  # shape (num_fourier_terms, num_right_panels)
 
 # Build static mapping matrix from full-span TE edges to right half-span aero strips
 te_edges_arr = np.asarray(TE_properties[2])
@@ -2732,10 +2745,8 @@ le_strip_center = 0.5 * (le_drag_mesh[:-1, :] + le_drag_mesh[1:, :])
 te_strip_center = 0.5 * (te_drag_mesh[:-1, :] + te_drag_mesh[1:, :])
 mid_chord_drag_pts = 0.5 * (le_strip_center + te_strip_center)
 strip_sweep_halfchord = compute_half_chord_sweep(mid_chord_drag_pts)
-cos_sweep_stations = (
-    csdl.matvec(csdl.Variable(value=M_drag_to_stations), csdl.cos(strip_sweep_halfchord))
-    if use_swept_stratford else None
-)
+cos_sweep_stations_ibl = csdl.matvec(csdl.Variable(value=M_drag_to_stations), csdl.cos(strip_sweep_halfchord))
+cos_sweep_stations = cos_sweep_stations_ibl if use_swept_stratford else None
 max_half_chord_sweep = csdl.maximum(strip_sweep_halfchord, axes=(0,), rho=50.0)
 half_chord_sweep_excess = max_half_chord_sweep - (60.0 * np.pi / 180.0)
 
@@ -3378,6 +3389,8 @@ for node_idx in range(num_nodes):
             panel_beta_right=beta_n_nodes[node_idx, :num_right_panels],
             swept_kt=True,
             c_cal=wave_drag_c_cal,
+            mach_quadrature_offsets=wave_drag_mach_offsets,
+            mach_quadrature_weights=wave_drag_mach_weights,
         )
     wave_drag_results.append(node_wave)
     CD_wave_nodes.append(csdl.reshape(node_wave['CD_wave'], (1,)))
@@ -3403,6 +3416,7 @@ CD0_base = 0.0050
 CD0_misc = float(os.environ.get('CD0_MISC', 0.0035))  # 35 drag counts for misc parasite drag
 CD0_total = CD0_base + CD0_misc
 
+station_tc_ibl = csdl.matvec(csdl.Variable(value=M_drag_to_stations), strip_tc)
 ibl_results = evaluate_bwb_viscous_ibl(
     cp_node0=Cp[0],
     dynamic_panel_centers=dynamic_panel_centers,
@@ -3414,6 +3428,10 @@ ibl_results = evaluate_bwb_viscous_ibl(
     strip_area=strip_area,
     total_strip_area=total_strip_area,
     cp_incomp_node0=cp_incomp_nodes[0],
+    station_tc=station_tc_ibl,
+    cos_sweep_stations=cos_sweep_stations_ibl,
+    panel_normals=outputs['panel_normal'][0],
+    panel_areas=outputs['panel_area'][0],
 )
 
 CD_viscous_ibl = ibl_results['CD_viscous']
@@ -3434,10 +3452,15 @@ H_section_both = ibl_results['H_section_both']
 H_upper_matrix = ibl_results['H_upper_matrix']
 
 if viscous_drag_mode == 'ibl':
-    # Decouple fixed aircraft component parasite drag area (nacelles, pylons, fins/winglets, excrescences)
-    # from variable wing area so wing chord changes only penalize actual wetted/wing boundary-layer drag.
+    # Split miscellaneous parasite drag into fixed component drag (twin nacelles, pylons, wingtip fins on S_ref_init ~ 10 cts)
+    # and wetted-area-proportional excrescence drag (gaps, fasteners, steps, hinge cavities, door seams scaled by 3D S_wet_total ~ 25 cts).
     S_ref_init = 10.0 * (scale_factor ** 2)
-    D_misc = CD0_misc * q_inf * S_ref_init
+    CD0_misc_fixed = min(float(os.environ.get('CD0_MISC_FIXED', 0.0010)), CD0_misc)
+    CD0_excrescence = max(0.0, CD0_misc - CD0_misc_fixed)
+    S_wet_total = csdl.sum(outputs['panel_area'][0])
+    D_misc_fixed = CD0_misc_fixed * q_inf * S_ref_init
+    D_excrescence = (0.5 * CD0_excrescence) * q_inf * S_wet_total
+    D_misc = D_misc_fixed + D_excrescence
     CD_misc_eff = D_misc / (q_inf * total_strip_area)
     cd_viscous_elem_ibl = ibl_results['cd_viscous_elem']
     cd_viscous_elem = cd_viscous_elem_ibl + CD_misc_eff
@@ -4773,36 +4796,49 @@ if __name__ == '__main__':
             main_script=sys.modules[__name__],
         )
 
+        if stall_model == 'stratford_closure':
+            _diag_panel_forces = np.asarray(jax_sim[panel_forces_corr_cruise])
+            _diag_panel_lift = np.asarray(jax_sim[panel_forces_corr_cruise])[:, 2]
+            _diag_mu_w = np.asarray(jax_sim[mu_w_stall_cruise])
+            _diag_cdi_trefftz = float(np.asarray(jax_sim[CDi_Trefftz_reconciled]).reshape(-1)[0])
+            _diag_lift_ratio = float(np.asarray(jax_sim[k_reconcile_cruise]).reshape(-1)[0])
+        else:
+            _diag_panel_forces = np.asarray(jax_sim[panel_forces_right_cruise])
+            _diag_panel_lift = np.asarray(jax_sim[panel_lift_right_cruise])
+            _diag_mu_w = np.asarray(jax_sim[mu_w])[0:1]
+            _diag_cdi_trefftz = float(np.asarray(jax_sim[CDi]).reshape(-1)[0])
+            _diag_lift_ratio = float(np.asarray(jax_sim[trefftz_lift_ratio]).reshape(-1)[0])
+
         wake_load_diagnostic.record(
             iteration=iteration,
             panel_centers=np.asarray(jax_sim[dynamic_panel_centers_right]),
-            panel_forces=np.asarray(jax_sim[panel_forces_right_cruise]),
+            panel_forces=_diag_panel_forces,
             panel_mesh=np.asarray(jax_sim[panel_mesh]),
-            mu_w=np.asarray(jax_sim[mu_w]),
+            mu_w=_diag_mu_w,
             te_edges=np.asarray(TE_properties[2]),
             rho_inf=float(np.asarray(rho_array.value).reshape(-1)[0]),
             velocity_inf=float(np.asarray(cruise_speed.value).reshape(-1)[0]),
             sound_speed=float(np.asarray(sos_array.value).reshape(-1)[0]),
             cl=float(np.asarray(jax_sim[CL]).reshape(-1)[0]),
             cdi_fourier=float(np.asarray(jax_sim[CDi_Fourier]).reshape(-1)[0]),
-            cdi_trefftz=float(np.asarray(jax_sim[CDi]).reshape(-1)[0]),
-            trefftz_lift_ratio=float(np.asarray(jax_sim[trefftz_lift_ratio]).reshape(-1)[0]),
+            cdi_trefftz=_diag_cdi_trefftz,
+            trefftz_lift_ratio=_diag_lift_ratio,
         )
         wake_closure_diagnostic.record(
             iteration=iteration,
             panel_centers=np.asarray(jax_sim[dynamic_panel_centers_right]),
-            panel_forces=np.asarray(jax_sim[panel_forces_right_cruise]),
-            panel_lift=np.asarray(jax_sim[panel_lift_right_cruise]),
+            panel_forces=_diag_panel_forces,
+            panel_lift=_diag_panel_lift,
             panel_mesh=np.asarray(jax_sim[panel_mesh]),
-            mu_w=np.asarray(jax_sim[mu_w]),
+            mu_w=_diag_mu_w,
             te_edges=np.asarray(TE_properties[2]),
             rho_inf=float(np.asarray(rho_array.value).reshape(-1)[0]),
             velocity_inf=float(np.asarray(cruise_speed.value).reshape(-1)[0]),
             sound_speed=float(np.asarray(sos_array.value).reshape(-1)[0]),
             cl=float(np.asarray(jax_sim[CL]).reshape(-1)[0]),
             cdi_fourier=float(np.asarray(jax_sim[CDi_Fourier]).reshape(-1)[0]),
-            cdi_trefftz=float(np.asarray(jax_sim[CDi]).reshape(-1)[0]),
-            trefftz_lift_ratio=float(np.asarray(jax_sim[trefftz_lift_ratio]).reshape(-1)[0]),
+            cdi_trefftz=_diag_cdi_trefftz,
+            trefftz_lift_ratio=_diag_lift_ratio,
         )
     
         # Record history metrics

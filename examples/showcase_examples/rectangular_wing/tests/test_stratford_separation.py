@@ -548,5 +548,52 @@ def test_stratford_bspline_interpolation_fidelity(request, mesh_fixture):
     assert max_spike > S_CRIT
 
 
+def test_stratford_scamber_virtual_origin_and_cosine_te_cushion(fast_mesh):
+    """Verify Change 6: aft-loaded S-camber + half-cosine TE cusp stays attached (< S_crit) cleanly."""
+    topo = build_stratford_topology(
+        points=fast_mesh.points * 7.5,
+        cells_dict=fast_mesh.cells_dict,
+        num_ffd_stations=5,
+        scale_factor=1.0,
+    )
+    pts = fast_mesh.points * 7.5
+    quads = fast_mesh.cells_dict['quad']
+    total_quads = len(quads)
+    centers = pts[quads].mean(axis=1)
+    n_st = topo['num_mesh_stations']
+
+    # S-cambered centerbody Cp profile (gentle forward -0.22 -> aft reflex suction -0.39 -> smooth TE +0.22)
+    # on a 30m centerbody chord, verifying virtual origin + smooth TE cusp taper keep S attached.
+    centers_30m = centers * 4.0  # 30 m chord, 20 panels
+    cp_scamber = np.zeros(total_quads)
+    u_ref = np.array([
+        0.84, 0.72, 0.45, 0.10, -0.20, -0.37, -0.35, -0.30, -0.25, -0.20,
+        -0.16, -0.22, -0.35, -0.39, -0.23, -0.04, 0.06, 0.12, 0.17, 0.22,
+    ])
+    l_ref = np.linspace(0.75, 0.16, 20)
+    for st in range(n_st):
+        u_idx = topo['ibl_topology']['upper_indices'][st]
+        l_idx = topo['ibl_topology']['lower_indices'][st]
+        cp_scamber[u_idx] = u_ref
+        cp_scamber[l_idx] = l_ref
+
+    rec = csdl.Recorder()
+    rec.start()
+    res = evaluate_stratford_separation(
+        cp_node0=csdl.Variable(value=cp_scamber),
+        dynamic_panel_centers=csdl.Variable(value=centers_30m),
+        v_cruise=csdl.Variable(value=250.0),
+        rho_cruise=csdl.Variable(value=0.38),
+        mu_air=csdl.Variable(value=1.4e-5),
+        stratford_topology=topo,
+        check_lower_surface=True,
+    )
+    rec.stop()
+    sim = csdl.experimental.PySimulator(rec)
+    sim.run()
+    max_s = float(np.asarray(sim[res['max_stratford']]).item())
+    assert max_s < S_CRIT, f"Attached S-camber profile falsely exceeded S_crit: S={max_s}"
+
+
 
 

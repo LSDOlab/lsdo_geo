@@ -277,15 +277,30 @@ def compute_surface_stratford(
 
     # Static upper-triangular integration matrix: s_mid[:, k] = s0 + sum_{j<k} ds[:, j] + 0.5 * ds[:, k]
     t_mid_np = np.triu(np.ones((num_intervals, num_intervals)), k=1) + 0.5 * np.eye(num_intervals)
-    s_mid_all = csdl.expand(s0_eff, (num_mesh_stations, num_intervals), 'i->ij') + csdl.matmat(
-        ds_all, csdl.Variable(value=t_mid_np)
-    )
+    T_mid_var = csdl.Variable(value=t_mid_np)
+    s_total = s0_eff + csdl.sum(ds_all, axes=(1,)) + 1e-12
+    s_mid_geom = csdl.expand(s0_eff, (num_mesh_stations, num_intervals), 'i->ij') + csdl.matmat(ds_all, T_mid_var)
 
     grad_all = (cp_rec_end - cp_rec_start) / ds_all
-    adverse_all = sp_floor(s_mid_all * grad_all, 0.0, 50.0)
     cp_rec_mid_all = 0.5 * (cp_rec_start + cp_rec_end)
 
-    re_all = (rho * v_eff * s_mid_all) / mu_air
+    # Stratford (1959, Eq. 40) causal virtual-origin equivalent flat-plate run length s_eff:
+    # favorable/accelerating segments ahead of suction peak accumulate thinner (Ue/Up)^3 * ds,
+    # while recovery segments accumulate full 1.0 * ds, eliminating inflated S on aft-loaded /
+    # S-cambered centerbody profiles where Head's IBL confirms attached flow.
+    u_mid_sq_st = sp_floor(1.0 - 0.5 * (cp_eval[:, :-1] + cp_eval[:, 1:]), 0.1, 20.0)
+    u_0_sq_st = sp_floor(1.0 - cp_eval[:, 0], 0.1, 20.0)
+    u_p_sq_st = sp_floor(1.0 - cp_min_int, 0.1, 20.0)
+    alpha_rec = 1.0 - csdl.exp(-20.0 * cp_rec_mid_all)
+    s_fav_mid = (
+        csdl.expand(s0_eff * (u_0_sq_st ** 1.5), (num_mesh_stations, num_intervals), 'i->ij')
+        + csdl.matmat((1.0 - alpha_rec) * (u_mid_sq_st ** 1.5) * ds_all, T_mid_var)
+    ) / (u_p_sq_st ** 1.5)
+    s_rec_mid = csdl.matmat(alpha_rec * ds_all, T_mid_var)
+    s_eff_all = sp_floor(s_fav_mid + s_rec_mid, 1e-6, 100.0)
+
+    adverse_all = sp_floor(s_eff_all * grad_all, 0.0, 50.0)
+    re_all = (rho * v_eff * s_eff_all) / mu_air
     re_factor_all = (1e-6 * sp_floor(re_all, 1000.0, 0.01)) ** (-0.1)
     S_intervals = cp_rec_mid_all * csdl.sqrt(adverse_all + 1e-12) * re_factor_all
 
@@ -294,16 +309,22 @@ def compute_surface_stratford(
         gate_suction = 1.0 / (1.0 + csdl.exp(25.0 * (cp_min_int + 0.02)))
         S_intervals = gate_suction * S_intervals
 
+    if num_intervals >= 3:
+        # Smooth, mesh-independent trailing-edge cusp cushion (s/s_tot > 0.977):
+        # eliminates inviscid VortexAD Kutta stagnation spikes on half-cosine TE panels
+        # across 40C/50C/60C meshes without masking genuine aft/mid-chord separation.
+        s_frac_all = s_mid_geom / csdl.expand(s_total, (num_mesh_stations, num_intervals), 'i->ij')
+        w_te_cusp = 1.0 / (1.0 + csdl.exp(350.0 * (s_frac_all - 0.977)))
+        S_intervals = S_intervals * w_te_cusp
+
     ds_stack = csdl.concatenate([csdl.reshape(s0_eff, (1, num_mesh_stations)), csdl.transpose(ds_all)], axis=0)
-    s_total = s0_eff + csdl.sum(ds_all, axes=(1,)) + 1e-12
 
     # Exact associative O(K) Kreisselmeier-Steinhauser log-sum-exp recurrence along chord
     S_int_T = csdl.transpose(S_intervals)
     curr_m = csdl.Variable(value=np.zeros(num_mesh_stations))
     S_cum_list = [csdl.reshape(curr_m, (1, num_mesh_stations))]
     for k in range(num_intervals):
-        if k < num_intervals - 1 or num_intervals < 3:
-            curr_m = curr_m + inv_rho * csdl.softplus(rho_smooth_max * (S_int_T[k] - curr_m))
+        curr_m = curr_m + inv_rho * csdl.softplus(rho_smooth_max * (S_int_T[k] - curr_m))
         S_cum_list.append(csdl.reshape(curr_m, (1, num_mesh_stations)))
 
     S_cum = csdl.concatenate(S_cum_list, axis=0)
