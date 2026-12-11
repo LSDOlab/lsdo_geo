@@ -1,6 +1,6 @@
 """
-Benchmarking Script: Implicit vs. Explicit Geometry Parameterization
-===================================================================
+Benchmarking Script: Implicit vs. Explicit vs. Direct Manipulation Geometry Parameterization
+===========================================================================================
 Experimental Platform: ex_rectangular_wing_aero_shape_optimization.py
 
 Isolated Parameterization Benchmark:
@@ -19,6 +19,12 @@ Compares:
    - Optimizer design variables: chord_stretch_dv, span_stretch_dv (2 DVs)
    - Optimizer constraints: planform_area == 10.0, AR <= 15.0 (2 constraints)
 
+3. Direct Manipulation Formulation ('direct_manipulation'):
+   - Implicit ParameterizationSolver enforcing two pilot point coordinates:
+     wing tip y-coordinate and root chord trailing edge x-coordinate
+   - Optimizer design variables: wing_tip_y_dv, root_te_x_dv (2 DVs)
+   - Optimizer constraints: planform_area == 10.0, AR <= 15.0 (2 constraints)
+
 Metrics tracked:
 - Number of major optimization iterations
 - Number of function evaluations (nfev)
@@ -30,12 +36,12 @@ Metrics tracked:
 Tests:
 - Part 1: Baseline comparison starting from initial un-deformed geometry
 - Part 2: Statistical comparison over Latin Hypercube Sampling (LHS) of initial conditions
-          (1D LHS for implicit, 2D LHS for explicit)
 """
 
 import os
 os.environ["JAX_PLATFORMS"] = "cpu"
 import sys
+import argparse
 import time
 import pickle
 import json
@@ -51,6 +57,51 @@ if script_dir not in sys.path:
 # Import model builder from isolated rectangular wing optimization script
 from ex_rectangular_wing_aero_shape_optimization import build_optimization_model
 import modopt
+
+
+FORMULATION_CONFIGS = {
+    'ar_area': {
+        'key': 'implicit',
+        'label': 'Implicit (ar_area)',
+        'short_label': 'Implicit',
+        'baseline_x0': {'aspect_ratio': 10.0},
+        'lhs_names': ['aspect_ratio'],
+        'lhs_low': np.array([5.0]),
+        'lhs_high': np.array([13.0]),
+        'seed_offset': 0,
+        'color': '#1f4e79',
+        'facecolor': '#d0e1fd',
+    },
+    'chord_span': {
+        'key': 'explicit',
+        'label': 'Explicit (chord_span)',
+        'short_label': 'Explicit',
+        'baseline_x0': {'chord_stretch_dv': 0.0, 'span_stretch_dv': 0.0},
+        'lhs_names': ['chord_stretch_dv', 'span_stretch_dv'],
+        'lhs_low': np.array([-0.25, -1.5]),
+        'lhs_high': np.array([0.35, 1.5]),
+        'seed_offset': 100,
+        'color': '#c0392b',
+        'facecolor': '#f8d7da',
+    },
+    'direct_manipulation': {
+        'key': 'direct_manipulation',
+        'label': 'Direct Manipulation',
+        'short_label': 'DirectManip',
+        'baseline_x0': {'wing_tip_y_dv': 5.0, 'root_te_x_dv': 1.0},
+        'lhs_names': ['wing_tip_y_dv', 'root_te_x_dv'],
+        'lhs_low': np.array([3.5, 0.875]),
+        'lhs_high': np.array([6.5, 1.175]),
+        'seed_offset': 200,
+        'color': '#8e44ad',
+        'facecolor': '#eadcf3',
+    },
+}
+
+FORMULATION_ALIASES = {
+    'implicit': 'ar_area',
+    'explicit': 'chord_span',
+}
 
 
 def run_single_optimization(sim, design_variables, outputs_dict, formulation, x0_dict, problem_name="opt", solver_acc=1e-7, maxiter=100):
@@ -148,15 +199,31 @@ def run_single_optimization(sim, design_variables, outputs_dict, formulation, x0
     return record
 
 
-def run_benchmark(n_samples=50, random_seed=42):
+def run_benchmark(
+    n_samples=100,
+    random_seed=42,
+    formulations=('ar_area', 'chord_span', 'direct_manipulation'),
+):
     """
-    Runs the complete benchmark suite comparing implicit vs explicit formulations:
+    Runs the benchmark suite across any subset of supported formulations
+    ('ar_area', 'chord_span', 'direct_manipulation'):
     - Baseline from initial geometry
     - Latin Hypercube Sampling across initial conditions
     """
+    selected_formulations = []
+    for f_name in formulations:
+        canonical = FORMULATION_ALIASES.get(f_name, f_name)
+        if canonical not in FORMULATION_CONFIGS:
+            raise ValueError(
+                f"Unknown formulation '{f_name}'. Choose from {list(FORMULATION_CONFIGS.keys())}."
+            )
+        if canonical not in selected_formulations:
+            selected_formulations.append(canonical)
+
     print("=" * 80)
-    print("IMPLICIT VS. EXPLICIT GEOMETRY PARAMETERIZATION BENCHMARK")
+    print("RECTANGULAR WING GEOMETRY PARAMETERIZATION BENCHMARK")
     print("=" * 80)
+    print(f"Formulations:                {selected_formulations}")
     print(f"LHS Samples per Formulation: {n_samples}")
     print(f"Random Seed:                 {random_seed}")
     print(f"Refined Objective Scaler:    1.0e3 (CDi)")
@@ -166,241 +233,184 @@ def run_benchmark(n_samples=50, random_seed=42):
     # -------------------------------------------------------------------------
     # 1. BUILD MODELS (ONE-TIME COMPILATION FOR EACH FORMULATION)
     # -------------------------------------------------------------------------
-    print("\n[1/4] Building and compiling Implicit ('ar_area') Model...")
-    t0 = time.perf_counter()
-    sim_imp, dvs_imp, outs_imp, geo_imp, ffd_imp = build_optimization_model(formulation='ar_area', obj_scaler=1e3)
-    # Warm-up / compile simulator once
-    prob_warmup_imp = modopt.CSDLAlphaProblem(problem_name='warmup_imp', simulator=sim_imp)
-    opt_warmup_imp = modopt.PySLSQP(prob_warmup_imp, solver_options={'maxiter': 1, 'iprint': 0}, turn_off_outputs=True)
-    opt_warmup_imp.solve()
-    t_compile_imp = time.perf_counter() - t0
-    print(f"  Implicit model ready and compiled in {t_compile_imp:.2f} s.")
-
-    print("\n[2/4] Building and compiling Explicit ('chord_span') Model...")
-    t0 = time.perf_counter()
-    sim_exp, dvs_exp, outs_exp, geo_exp, ffd_exp = build_optimization_model(formulation='chord_span', obj_scaler=1e3)
-    # Warm-up / compile simulator once
-    prob_warmup_exp = modopt.CSDLAlphaProblem(problem_name='warmup_exp', simulator=sim_exp)
-    opt_warmup_exp = modopt.PySLSQP(prob_warmup_exp, solver_options={'maxiter': 1, 'iprint': 0}, turn_off_outputs=True)
-    opt_warmup_exp.solve()
-    t_compile_exp = time.perf_counter() - t0
-    print(f"  Explicit model ready and compiled in {t_compile_exp:.2f} s.")
+    models = {}
+    for idx, form_name in enumerate(selected_formulations, start=1):
+        cfg = FORMULATION_CONFIGS[form_name]
+        print(f"\n[{idx}/{len(selected_formulations)}] Building and compiling {cfg['label']} Model...")
+        t0 = time.perf_counter()
+        sim, dvs, outs, geo, ffd = build_optimization_model(formulation=form_name, obj_scaler=1e3)
+        prob_warmup = modopt.CSDLAlphaProblem(problem_name=f"warmup_{cfg['key']}", simulator=sim)
+        opt_warmup = modopt.PySLSQP(prob_warmup, solver_options={'maxiter': 1, 'iprint': 0}, turn_off_outputs=True)
+        opt_warmup.solve()
+        t_compile = time.perf_counter() - t0
+        print(f"  {cfg['label']} model ready and compiled in {t_compile:.2f} s.")
+        models[form_name] = {'sim': sim, 'dvs': dvs, 'outs': outs, 'geo': geo, 'ffd': ffd}
 
     # -------------------------------------------------------------------------
     # 2. BASELINE COMPARISON FROM INITIAL GEOMETRY
     # -------------------------------------------------------------------------
     print("\n" + "=" * 80)
-    print("[3/4] BENCHMARK PART 1: BASELINE (STARTING FROM INITIAL GEOMETRY)")
+    print("BENCHMARK PART 1: BASELINE (STARTING FROM INITIAL GEOMETRY)")
     print("=" * 80)
 
-    baseline_x0_imp = {
-        'aspect_ratio': 10.0,
-    }
-    baseline_x0_exp = {
-        'chord_stretch_dv': 0.0,
-        'span_stretch_dv': 0.0,
-    }
+    baseline_results = {}
+    for form_name in selected_formulations:
+        cfg = FORMULATION_CONFIGS[form_name]
+        mdl = models[form_name]
+        print(f"\nRunning Baseline {cfg['label']}...")
+        res_base = run_single_optimization(
+            sim=mdl['sim'],
+            design_variables=mdl['dvs'],
+            outputs_dict=mdl['outs'],
+            formulation=form_name,
+            x0_dict=cfg['baseline_x0'],
+            problem_name=f"baseline_{cfg['key']}",
+        )
+        baseline_results[form_name] = res_base
+        print(f"  {cfg['label']} Baseline: Iters={res_base['iterations']}, Fev={res_base['nfev']}, Time={res_base['time']:.2f}s, CDi={res_base['cdi_counts']:.2f} counts, CL={res_base['cl']:.4f}")
 
-    print("\nRunning Baseline Implicit ('ar_area')...")
-    res_base_imp = run_single_optimization(
-        sim=sim_imp,
-        design_variables=dvs_imp,
-        outputs_dict=outs_imp,
-        formulation='ar_area',
-        x0_dict=baseline_x0_imp,
-        problem_name='baseline_implicit'
-    )
-    print(f"  Implicit Baseline: Iters={res_base_imp['iterations']}, Fev={res_base_imp['nfev']}, Time={res_base_imp['time']:.2f}s, CDi={res_base_imp['cdi_counts']:.2f} counts, CL={res_base_imp['cl']:.4f}")
-
-    print("\nRunning Baseline Explicit ('chord_span')...")
-    res_base_exp = run_single_optimization(
-        sim=sim_exp,
-        design_variables=dvs_exp,
-        outputs_dict=outs_exp,
-        formulation='chord_span',
-        x0_dict=baseline_x0_exp,
-        problem_name='baseline_explicit'
-    )
-    print(f"  Explicit Baseline: Iters={res_base_exp['iterations']}, Fev={res_base_exp['nfev']}, Time={res_base_exp['time']:.2f}s, CDi={res_base_exp['cdi_counts']:.2f} counts, CL={res_base_exp['cl']:.4f}")
-
-    # Baseline side-by-side summary table
-    print("\n" + "-" * 75)
-    print(f"{'Metric':<30} | {'Implicit (ar_area)':<20} | {'Explicit (chord_span)':<20}")
-    print("-" * 75)
-    print(f"{'Major Iterations':<30} | {res_base_imp['iterations']:<20d} | {res_base_exp['iterations']:<20d}")
-    print(f"{'Function Evaluations (nfev)':<30} | {res_base_imp['nfev']:<20d} | {res_base_exp['nfev']:<20d}")
-    print(f"{'Gradient Evaluations (ngev)':<30} | {res_base_imp['ngev']:<20d} | {res_base_exp['ngev']:<20d}")
-    print(f"{'Optimization Time (s)':<30} | {res_base_imp['time']:<20.2f} | {res_base_exp['time']:<20.2f}")
-    print(f"{'Final Trefftz CDi (counts)':<30} | {res_base_imp['cdi_counts']:<20.2f} | {res_base_exp['cdi_counts']:<20.2f}")
-    print(f"{'Final CL':<30} | {res_base_imp['cl']:<20.4f} | {res_base_exp['cl']:<20.4f}")
-    print(f"{'Final Aspect Ratio':<30} | {res_base_imp['aspect_ratio']:<20.2f} | {res_base_exp['aspect_ratio']:<20.2f}")
-    print(f"{'Final Planform Area (m^2)':<30} | {res_base_imp['planform_area']:<20.3f} | {res_base_exp['planform_area']:<20.3f}")
-    print(f"{'Solver Status':<30} | {res_base_imp['message']:<20} | {res_base_exp['message']:<20}")
-    print("-" * 75)
+    # Baseline summary table
+    sep_len = 33 + 24 * len(selected_formulations)
+    print("\n" + "-" * sep_len)
+    header = f"{'Metric':<30}" + "".join(f" | {FORMULATION_CONFIGS[f]['label']:<21}" for f in selected_formulations)
+    print(header)
+    print("-" * sep_len)
+    for label, key, fmt in [
+        ('Major Iterations', 'iterations', 'd'),
+        ('Function Evaluations (nfev)', 'nfev', 'd'),
+        ('Gradient Evaluations (ngev)', 'ngev', 'd'),
+        ('Optimization Time (s)', 'time', '.2f'),
+        ('Final Trefftz CDi (counts)', 'cdi_counts', '.2f'),
+        ('Final CL', 'cl', '.4f'),
+        ('Final Aspect Ratio', 'aspect_ratio', '.2f'),
+        ('Final Planform Area (m^2)', 'planform_area', '.3f'),
+    ]:
+        row = f"{label:<30}" + "".join(
+            f" | {format(baseline_results[f][key], fmt):<21}" for f in selected_formulations
+        )
+        print(row)
+    print("-" * sep_len)
 
     # -------------------------------------------------------------------------
     # 3. LATIN HYPERCUBE SAMPLING (LHS) COMPARISON
     # -------------------------------------------------------------------------
     print("\n" + "=" * 80)
-    print(f"[4/4] BENCHMARK PART 2: LATIN HYPERCUBE SAMPLING ({n_samples} SAMPLES EACH)")
+    print(f"BENCHMARK PART 2: LATIN HYPERCUBE SAMPLING ({n_samples} SAMPLES EACH)")
     print("=" * 80)
 
-    # Generate LHS for Implicit: 1D space [aspect_ratio]
-    # AR bounds: [5.0, 13.0]
-    lhs_bounds_imp_low = np.array([5.0])
-    lhs_bounds_imp_high = np.array([13.0])
-    sampler_imp = qmc.LatinHypercube(d=1, seed=random_seed)
-    unit_samples_imp = sampler_imp.random(n=n_samples)
-    lhs_samples_imp = qmc.scale(unit_samples_imp, lhs_bounds_imp_low, lhs_bounds_imp_high)
+    lhs_results = {}
+    for form_name in selected_formulations:
+        cfg = FORMULATION_CONFIGS[form_name]
+        mdl = models[form_name]
+        dim = len(cfg['lhs_names'])
+        sampler = qmc.LatinHypercube(d=dim, seed=random_seed + cfg['seed_offset'])
+        lhs_samples = qmc.scale(sampler.random(n=n_samples), cfg['lhs_low'], cfg['lhs_high'])
 
-    # Generate LHS for Explicit: 2D space [chord_stretch_dv, span_stretch_dv]
-    # chord_stretch: [-0.25, 0.35], span_stretch: [-1.5, 1.5]
-    lhs_bounds_exp_low = np.array([-0.25, -1.5])
-    lhs_bounds_exp_high = np.array([0.35, 1.5])
-    sampler_exp = qmc.LatinHypercube(d=2, seed=random_seed + 100)
-    unit_samples_exp = sampler_exp.random(n=n_samples)
-    lhs_samples_exp = qmc.scale(unit_samples_exp, lhs_bounds_exp_low, lhs_bounds_exp_high)
-
-    results_lhs_imp = []
-    results_lhs_exp = []
-
-    # Run Implicit LHS
-    print(f"\n--- Running Implicit ('ar_area') LHS ({n_samples} samples) ---")
-    t_lhs_imp_start = time.perf_counter()
-    for i, sample in enumerate(lhs_samples_imp):
-        x0_s = {
-            'aspect_ratio': sample[0],
-        }
-        res = run_single_optimization(
-            sim=sim_imp,
-            design_variables=dvs_imp,
-            outputs_dict=outs_imp,
-            formulation='ar_area',
-            x0_dict=x0_s,
-            problem_name=f'lhs_imp_{i}'
-        )
-        results_lhs_imp.append(res)
-        status_str = "SUCCESS" if res['success'] else f"FAILED({res['status']})"
-        if (i + 1) % 10 == 0 or (i + 1) == n_samples or not res['success']:
-            print(f"  [Implicit {i+1:3d}/{n_samples}] AR0={sample[0]:5.2f} | Iters={res['iterations']:2d} Fev={res['nfev']:2d} Time={res['time']:5.2f}s | CDi={res['cdi_counts']:5.2f} counts | {status_str}")
-
-    t_lhs_imp_total = time.perf_counter() - t_lhs_imp_start
-    print(f"Implicit LHS completed in {t_lhs_imp_total:.2f} s ({t_lhs_imp_total/n_samples:.2f} s/solve).")
-
-    # Run Explicit LHS
-    print(f"\n--- Running Explicit ('chord_span') LHS ({n_samples} samples) ---")
-    t_lhs_exp_start = time.perf_counter()
-    for i, sample in enumerate(lhs_samples_exp):
-        x0_s = {
-            'chord_stretch_dv': sample[0],
-            'span_stretch_dv': sample[1],
-        }
-        res = run_single_optimization(
-            sim=sim_exp,
-            design_variables=dvs_exp,
-            outputs_dict=outs_exp,
-            formulation='chord_span',
-            x0_dict=x0_s,
-            problem_name=f'lhs_exp_{i}'
-        )
-        results_lhs_exp.append(res)
-        status_str = "SUCCESS" if res['success'] else f"FAILED({res['status']})"
-        if (i + 1) % 10 == 0 or (i + 1) == n_samples or not res['success']:
-            print(f"  [Explicit {i+1:3d}/{n_samples}] c_str0={sample[0]:5.2f} b_str0={sample[1]:5.2f} | Iters={res['iterations']:2d} Fev={res['nfev']:2d} Time={res['time']:5.2f}s | CDi={res['cdi_counts']:5.2f} counts | {status_str}")
-
-    t_lhs_exp_total = time.perf_counter() - t_lhs_exp_start
-    print(f"Explicit LHS completed in {t_lhs_exp_total:.2f} s ({t_lhs_exp_total/n_samples:.2f} s/solve).")
+        print(f"\n--- Running {cfg['label']} LHS ({n_samples} samples) ---")
+        t_lhs_start = time.perf_counter()
+        records = []
+        for i, sample in enumerate(lhs_samples):
+            x0_s = {name: sample[j] for j, name in enumerate(cfg['lhs_names'])}
+            res = run_single_optimization(
+                sim=mdl['sim'],
+                design_variables=mdl['dvs'],
+                outputs_dict=mdl['outs'],
+                formulation=form_name,
+                x0_dict=x0_s,
+                problem_name=f"lhs_{cfg['key']}_{i}",
+            )
+            records.append(res)
+            status_str = "SUCCESS" if res['success'] else f"FAILED({res['status']})"
+            if (i + 1) % 10 == 0 or (i + 1) == n_samples or not res['success']:
+                x0_str = " ".join(f"{n}={sample[j]:.3f}" for j, n in enumerate(cfg['lhs_names']))
+                print(f"  [{cfg['short_label']} {i+1:3d}/{n_samples}] {x0_str} | Iters={res['iterations']:2d} Fev={res['nfev']:2d} Time={res['time']:5.2f}s | CDi={res['cdi_counts']:5.2f} counts | {status_str}")
+        t_lhs_total = time.perf_counter() - t_lhs_start
+        print(f"{cfg['label']} LHS completed in {t_lhs_total:.2f} s ({t_lhs_total/n_samples:.2f} s/solve).")
+        lhs_results[form_name] = records
 
     # -------------------------------------------------------------------------
-    # 4. STATISTICAL ANALYSIS & TELEMETRY SUMMARY
+    # 4. SAVE & MERGE DATA FILES
     # -------------------------------------------------------------------------
-    iters_imp = np.array([r['iterations'] for r in results_lhs_imp])
-    iters_exp = np.array([r['iterations'] for r in results_lhs_exp])
-
-    fev_imp = np.array([r['nfev'] for r in results_lhs_imp])
-    fev_exp = np.array([r['nfev'] for r in results_lhs_exp])
-
-    time_imp = np.array([r['time'] for r in results_lhs_imp])
-    time_exp = np.array([r['time'] for r in results_lhs_exp])
-
-    conv_imp = np.array([r['success'] for r in results_lhs_imp])
-    conv_exp = np.array([r['success'] for r in results_lhs_exp])
-
-    cdi_imp = np.array([r['cdi_counts'] for r in results_lhs_imp if r['success']])
-    cdi_exp = np.array([r['cdi_counts'] for r in results_lhs_exp if r['success']])
-
-    print("\n" + "=" * 80)
-    print("STATISTICAL BENCHMARK SUMMARY OVER LHS SAMPLES")
-    print("=" * 80)
-    print(f"{'Metric':<30} | {'Implicit (ar_area)':<20} | {'Explicit (chord_span)':<20} | {'Comparison (Exp / Imp)':<20}")
-    print("-" * 96)
-    print(f"{'Total Samples':<30} | {n_samples:<20d} | {n_samples:<20d} | 1.00x")
-    print(f"{'Converged Solves':<30} | {np.sum(conv_imp):d} / {n_samples:d} ({np.mean(conv_imp)*100:.1f}%) | {np.sum(conv_exp):d} / {n_samples:d} ({np.mean(conv_exp)*100:.1f}%) | -")
-    print("-" * 96)
-    print(f"{'Mean Major Iterations':<30} | {np.mean(iters_imp):<20.2f} | {np.mean(iters_exp):<20.2f} | {np.mean(iters_exp)/np.mean(iters_imp):.2f}x")
-    print(f"{'Median Major Iterations':<30} | {np.median(iters_imp):<20.1f} | {np.median(iters_exp):<20.1f} | {np.median(iters_exp)/np.median(iters_imp):.2f}x")
-    print(f"{'Min / Max Iterations':<30} | {np.min(iters_imp)} / {np.max(iters_imp):<16} | {np.min(iters_exp)} / {np.max(iters_exp):<16} | -")
-    print(f"{'Iteration Std Dev':<30} | {np.std(iters_imp):<20.2f} | {np.std(iters_exp):<20.2f} | -")
-    print("-" * 96)
-    print(f"{'Mean Function Evaluations':<30} | {np.mean(fev_imp):<20.2f} | {np.mean(fev_exp):<20.2f} | {np.mean(fev_exp)/np.mean(fev_imp):.2f}x")
-    print(f"{'Median Function Evaluations':<30} | {np.median(fev_imp):<20.1f} | {np.median(fev_exp):<20.1f} | {np.median(fev_exp)/np.median(fev_imp):.2f}x")
-    print(f"{'Min / Max Function Evals':<30} | {np.min(fev_imp)} / {np.max(fev_imp):<16} | {np.min(fev_exp)} / {np.max(fev_exp):<16} | -")
-    print("-" * 96)
-    print(f"{'Mean Solve Time (s)':<30} | {np.mean(time_imp):<20.2f} | {np.mean(time_exp):<20.2f} | {np.mean(time_exp)/np.mean(time_imp):.2f}x")
-    print(f"{'Median Solve Time (s)':<30} | {np.median(time_imp):<20.2f} | {np.median(time_exp):<20.2f} | {np.median(time_exp)/np.median(time_imp):.2f}x")
-    print(f"{'Total Benchmark Time (s)':<30} | {t_lhs_imp_total:<20.2f} | {t_lhs_exp_total:<20.2f} | {t_lhs_exp_total/t_lhs_imp_total:.2f}x")
-    print("-" * 96)
-    if len(cdi_imp) > 0 and len(cdi_exp) > 0:
-        print(f"{'Mean Optimal CDi (counts)':<30} | {np.mean(cdi_imp):<20.2f} | {np.mean(cdi_exp):<20.2f} | -")
-    print("=" * 96)
-
-    # -------------------------------------------------------------------------
-    # 5. SAVE DATA FILES
-    # -------------------------------------------------------------------------
-    results_payload = {
-        'metadata': {
-            'n_samples': n_samples,
-            'random_seed': random_seed,
-            'timestamp': time.strftime("%Y-%m-%d %H:%M:%S"),
-        },
-        'baseline': {
-            'implicit': res_base_imp,
-            'explicit': res_base_exp,
-        },
-        'lhs': {
-            'implicit': results_lhs_imp,
-            'explicit': results_lhs_exp,
-        },
-        'summary': {
-            'iterations': {
-                'implicit_mean': float(np.mean(iters_imp)),
-                'explicit_mean': float(np.mean(iters_exp)),
-                'implicit_median': float(np.median(iters_imp)),
-                'explicit_median': float(np.median(iters_exp)),
-            },
-            'function_evals': {
-                'implicit_mean': float(np.mean(fev_imp)),
-                'explicit_mean': float(np.mean(fev_exp)),
-                'implicit_median': float(np.median(fev_imp)),
-                'explicit_median': float(np.median(fev_exp)),
-            },
-            'solve_time': {
-                'implicit_mean': float(np.mean(time_imp)),
-                'explicit_mean': float(np.mean(time_exp)),
-                'implicit_median': float(np.median(time_imp)),
-                'explicit_median': float(np.median(time_exp)),
-            },
-            'convergence_rate': {
-                'implicit': float(np.mean(conv_imp)),
-                'explicit': float(np.mean(conv_exp)),
-            }
-        }
-    }
-
     pkl_path = os.path.join(script_dir, 'benchmark_results_implicit_vs_explicit.pkl')
+    if len(selected_formulations) < len(FORMULATION_CONFIGS) and os.path.exists(pkl_path):
+        with open(pkl_path, 'rb') as f:
+            results_payload = pickle.load(f)
+        results_payload.setdefault('metadata', {})['last_updated'] = time.strftime("%Y-%m-%d %H:%M:%S")
+    else:
+        results_payload = {
+            'metadata': {
+                'n_samples': n_samples,
+                'random_seed': random_seed,
+                'timestamp': time.strftime("%Y-%m-%d %H:%M:%S"),
+            },
+            'baseline': {},
+            'lhs': {},
+            'summary': {
+                'iterations': {},
+                'function_evals': {},
+                'solve_time': {},
+                'convergence_rate': {},
+            },
+        }
+
+    for form_name in selected_formulations:
+        key = FORMULATION_CONFIGS[form_name]['key']
+        results_payload['baseline'][key] = baseline_results[form_name]
+        results_payload['lhs'][key] = lhs_results[form_name]
+
+    summary = results_payload.setdefault('summary', {
+        'iterations': {},
+        'function_evals': {},
+        'solve_time': {},
+        'convergence_rate': {},
+    })
+    for form_name, cfg in FORMULATION_CONFIGS.items():
+        key = cfg['key']
+        if key not in results_payload['lhs']:
+            continue
+        records = results_payload['lhs'][key]
+        iters_arr = np.array([r['iterations'] for r in records])
+        fev_arr = np.array([r['nfev'] for r in records])
+        time_arr = np.array([r['time'] for r in records])
+        conv_arr = np.array([r['success'] for r in records])
+        cdi_arr = np.array([r['cdi_counts'] for r in records if r['success']])
+
+        summary['iterations'][f'{key}_mean'] = float(np.mean(iters_arr))
+        summary['iterations'][f'{key}_median'] = float(np.median(iters_arr))
+        summary['function_evals'][f'{key}_mean'] = float(np.mean(fev_arr))
+        summary['function_evals'][f'{key}_median'] = float(np.median(fev_arr))
+        summary['solve_time'][f'{key}_mean'] = float(np.mean(time_arr))
+        summary['solve_time'][f'{key}_median'] = float(np.median(time_arr))
+        summary['convergence_rate'][key] = float(np.mean(conv_arr))
+
+        print(f"\n[{key}] Converged: {np.sum(conv_arr)}/{len(records)} ({np.mean(conv_arr)*100:.1f}%) | "
+              f"Iters mean={np.mean(iters_arr):.2f} med={np.median(iters_arr):.1f} | "
+              f"Fev mean={np.mean(fev_arr):.2f} | "
+              f"Time mean={np.mean(time_arr):.2f}s med={np.median(time_arr):.2f}s"
+              + (f" | CDi mean={np.mean(cdi_arr):.2f} counts" if len(cdi_arr) > 0 else ""))
+
     with open(pkl_path, 'wb') as f:
         pickle.dump(results_payload, f)
     print(f"\nRaw benchmark data saved to: {pkl_path}")
+
+    if 'direct_manipulation' in selected_formulations:
+        dm_pkl_path = os.path.join(script_dir, 'benchmark_results_direct_manipulation.pkl')
+        dm_payload = {
+            'metadata': {
+                'n_samples': n_samples,
+                'random_seed': random_seed,
+                'timestamp': time.strftime("%Y-%m-%d %H:%M:%S"),
+            },
+            'baseline': {'direct_manipulation': baseline_results['direct_manipulation']},
+            'lhs': {'direct_manipulation': lhs_results['direct_manipulation']},
+            'summary': {
+                k: {sk: sv for sk, sv in v.items() if 'direct_manipulation' in sk}
+                for k, v in summary.items()
+            },
+        }
+        with open(dm_pkl_path, 'wb') as f:
+            pickle.dump(dm_payload, f)
+        print(f"Direct Manipulation data saved to: {dm_pkl_path}")
 
     json_path = os.path.join(script_dir, 'benchmark_summary.json')
     with open(json_path, 'w') as f:
@@ -408,95 +418,92 @@ def run_benchmark(n_samples=50, random_seed=42):
     print(f"Summary JSON saved to:       {json_path}")
 
     # -------------------------------------------------------------------------
-    # 6. GENERATE VISUALIZATION FIGURE (JOURNAL READY, NO TITLES/TAGS)
+    # 5. GENERATE VISUALIZATION FIGURE
     # -------------------------------------------------------------------------
-    print("\nGenerating publication-quality comparison figure...")
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10, 4.0), dpi=300)
+    plot_specs = [
+        (cfg['key'], cfg['label'], cfg['color'], cfg['facecolor'])
+        for cfg in FORMULATION_CONFIGS.values()
+        if cfg['key'] in results_payload['lhs']
+    ]
+    if len(plot_specs) >= 2:
+        print("\nGenerating publication-quality comparison figure...")
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.5, 4.0), dpi=300)
 
-    c_imp = '#1f4e79'  # Classic AIAA Navy
-    c_exp = '#c0392b'  # AIAA Crimson
+        iters_by_key = {k: np.array([r['iterations'] for r in results_payload['lhs'][k]]) for k, _, _, _ in plot_specs}
+        times_by_key = {k: np.array([r['time'] for r in results_payload['lhs'][k]]) for k, _, _, _ in plot_specs}
+        base_by_key = {k: results_payload['baseline'][k] for k, _, _, _ in plot_specs}
 
-    # Panel 1: Major Iterations Distribution (Grouped Discrete Histogram)
-    all_iters = np.arange(2, 8)
-    counts1 = [np.sum(iters_imp == k) / n_samples * 100 for k in all_iters]
-    counts2 = [np.sum(iters_exp == k) / n_samples * 100 for k in all_iters]
+        min_it = min(int(np.min(v)) for v in iters_by_key.values())
+        max_it = max(int(np.max(v)) for v in iters_by_key.values())
+        all_iters = np.arange(min_it, max_it + 2)
+        x_indices = np.arange(len(all_iters))
 
-    w = 0.38
-    x_indices = np.arange(len(all_iters))
-    b1 = ax1.bar(x_indices - w/2, counts1, width=w, color=c_imp,
-                 label='Implicit (ar_area)', alpha=0.9, edgecolor='black', linewidth=0.8)
-    b2 = ax1.bar(x_indices + w/2, counts2, width=w, color=c_exp,
-                 label='Explicit (chord_span)', alpha=0.9, edgecolor='black', linewidth=0.8)
+        n_bars = len(plot_specs)
+        w = 0.76 / n_bars
+        offsets = (np.arange(n_bars) - (n_bars - 1) / 2.0) * w
 
-    # Baseline markers on Panel A
-    base_it1 = res_base_imp['iterations']
-    base_it2 = res_base_exp['iterations']
-    ax1.scatter(np.where(all_iters == base_it1)[0][0] - w/2, 105, color='#ffd700', edgecolor='black', s=65, marker='D', zorder=5)
-    ax1.scatter(np.where(all_iters == base_it2)[0][0] + w/2, counts2[np.where(all_iters == base_it2)[0][0]] + 6,
-                color='#ffd700', edgecolor='black', s=65, marker='D', zorder=5, label='Baseline Geometry')
+        for idx_s, (k, label, col, _) in enumerate(plot_specs):
+            it_arr = iters_by_key[k]
+            counts = [np.sum(it_arr == it_val) / len(it_arr) * 100 for it_val in all_iters]
+            ax1.bar(x_indices + offsets[idx_s], counts, width=w, color=col,
+                    label=label, alpha=0.9, edgecolor='black', linewidth=0.8)
+            base_it = base_by_key[k]['iterations']
+            base_idx = np.where(all_iters == base_it)[0][0]
+            y_mark = min(counts[base_idx] + 6, 105)
+            ax1.scatter(base_idx + offsets[idx_s], y_mark, color='#ffd700', edgecolor='black',
+                        s=65, marker='D', zorder=5, label='Baseline Geometry' if idx_s == n_bars - 1 else None)
 
-    ax1.set_xticks(x_indices)
-    ax1.set_xticklabels(all_iters, fontsize=10.5)
-    ax1.set_xlabel('Major optimization iterations', fontsize=11)
-    ax1.set_ylabel('Percentage of LHS runs [%]', fontsize=11)
-    ax1.set_ylim(0, 115)
-    ax1.grid(axis='y', linestyle='--', alpha=0.35, color='#cccccc')
-    ax1.spines['top'].set_visible(False)
-    ax1.spines['right'].set_visible(False)
-    ax1.set_title('Major Optimization Iterations', fontsize=11, fontweight='bold', pad=10)
-    ax1.legend(loc='upper right', frameon=True, facecolor='white', edgecolor='#cccccc', framealpha=0.95, fontsize=10)
+        ax1.set_xticks(x_indices)
+        ax1.set_xticklabels(all_iters, fontsize=10.5)
+        ax1.set_xlabel('Major optimization iterations', fontsize=11)
+        ax1.set_ylabel('Percentage of LHS runs [%]', fontsize=11)
+        ax1.set_ylim(0, 115)
+        ax1.grid(axis='y', linestyle='--', alpha=0.35, color='#cccccc')
+        ax1.spines['top'].set_visible(False)
+        ax1.spines['right'].set_visible(False)
+        ax1.set_title('Major Optimization Iterations', fontsize=11, fontweight='bold', pad=10)
+        ax1.legend(loc='upper right', frameon=True, facecolor='white', edgecolor='#cccccc', framealpha=0.95, fontsize=9.5)
 
-    # Panel 2: Solve Time Distribution (Box-and-Whisker + Scatter + Baseline Marker)
-    fc_imp = '#d0e1fd'
-    fc_exp = '#f8d7da'
+        np.random.seed(42)
+        positions = np.arange(1, n_bars + 1)
+        time_lists = [times_by_key[k] for k, _, _, _ in plot_specs]
+        for idx_s, (k, label, col, fc) in enumerate(plot_specs):
+            jit = np.random.normal(positions[idx_s], 0.04, size=len(times_by_key[k]))
+            ax2.scatter(jit, times_by_key[k], color=col, alpha=0.35, s=22, edgecolors='none', zorder=2)
 
-    np.random.seed(42)
-    jit1 = np.random.normal(1, 0.04, size=len(time_imp))
-    jit2 = np.random.normal(2, 0.04, size=len(time_exp))
-    ax2.scatter(jit1, time_imp, color=c_imp, alpha=0.35, s=22, edgecolors='none', zorder=2)
-    ax2.scatter(jit2, time_exp, color=c_exp, alpha=0.35, s=22, edgecolors='none', zorder=2)
+        bp = ax2.boxplot(
+            time_lists, positions=positions, widths=0.46, patch_artist=True,
+            showmeans=False, showfliers=False, zorder=3,
+            medianprops=dict(color='black', linewidth=2.0),
+            whiskerprops=dict(linewidth=1.2, linestyle='--'),
+            capprops=dict(linewidth=1.2)
+        )
+        for idx_s, (k, label, col, fc) in enumerate(plot_specs):
+            bp['boxes'][idx_s].set(facecolor=fc, edgecolor=col, linewidth=1.4, alpha=0.85)
+            bp['whiskers'][2 * idx_s].set(color=col)
+            bp['whiskers'][2 * idx_s + 1].set(color=col)
+            bp['caps'][2 * idx_s].set(color=col)
+            bp['caps'][2 * idx_s + 1].set(color=col)
+            ax2.scatter(positions[idx_s], base_by_key[k]['time'], color='#ffd700', edgecolor='black',
+                        s=80, marker='D', zorder=5, label='Baseline Geometry' if idx_s == 0 else None)
+            ax2.text(positions[idx_s], np.max(times_by_key[k]) + 0.45, f"{np.mean(times_by_key[k]):.2f} s",
+                     ha='center', va='bottom', fontsize=8.8, fontweight='bold', color=col)
 
-    bp = ax2.boxplot(
-        [time_imp, time_exp], positions=[1, 2], widths=0.46, patch_artist=True,
-        showmeans=False, showfliers=False, zorder=3,
-        medianprops=dict(color='black', linewidth=2.0),
-        whiskerprops=dict(linewidth=1.2, linestyle='--'),
-        capprops=dict(linewidth=1.2)
-    )
-    bp['boxes'][0].set(facecolor=fc_imp, edgecolor=c_imp, linewidth=1.4, alpha=0.85)
-    bp['boxes'][1].set(facecolor=fc_exp, edgecolor=c_exp, linewidth=1.4, alpha=0.85)
-    bp['whiskers'][0].set(color=c_imp)
-    bp['whiskers'][1].set(color=c_imp)
-    bp['whiskers'][2].set(color=c_exp)
-    bp['whiskers'][3].set(color=c_exp)
-    bp['caps'][0].set(color=c_imp)
-    bp['caps'][1].set(color=c_imp)
-    bp['caps'][2].set(color=c_exp)
-    bp['caps'][3].set(color=c_exp)
+        ax2.set_xticks(positions)
+        ax2.set_xticklabels([lbl for _, lbl, _, _ in plot_specs], fontsize=9.5)
+        ax2.set_ylabel('Optimization solve time [s]', fontsize=11)
+        ax2.set_ylim(0, max(float(np.max(t)) for t in time_lists) * 1.25)
+        ax2.grid(axis='y', linestyle='--', alpha=0.35, color='#cccccc')
+        ax2.spines['top'].set_visible(False)
+        ax2.spines['right'].set_visible(False)
+        ax2.set_title('Optimization Solve Time', fontsize=11, fontweight='bold', pad=10)
+        ax2.legend(loc='upper left', frameon=True, facecolor='white', edgecolor='#cccccc', framealpha=0.95, fontsize=9.5)
 
-    ax2.scatter(1, res_base_imp['time'], color='#ffd700', edgecolor='black', s=80, marker='D', zorder=5, label='Baseline Geometry')
-    ax2.scatter(2, res_base_exp['time'], color='#ffd700', edgecolor='black', s=80, marker='D', zorder=5)
-
-    ax2.text(1, np.max(time_imp) + 0.45, f"{np.mean(time_imp):.2f} s",
-             ha='center', va='bottom', fontsize=8.8, fontweight='bold', color=c_imp)
-    ax2.text(2, np.max(time_exp) + 0.45, f"{np.mean(time_exp):.2f} s",
-             ha='center', va='bottom', fontsize=8.8, fontweight='bold', color=c_exp)
-
-    ax2.set_xticks([1, 2])
-    ax2.set_xticklabels(['Implicit (ar_area)', 'Explicit (chord_span)'], fontsize=10.5)
-    ax2.set_ylabel('Optimization solve time [s]', fontsize=11)
-    ax2.set_ylim(0, max(np.max(time_exp), np.max(time_imp)) * 1.25)
-    ax2.grid(axis='y', linestyle='--', alpha=0.35, color='#cccccc')
-    ax2.spines['top'].set_visible(False)
-    ax2.spines['right'].set_visible(False)
-    ax2.set_title('Optimization Solve Time', fontsize=11, fontweight='bold', pad=10)
-    ax2.legend(loc='upper left', frameon=True, facecolor='white', edgecolor='#cccccc', framealpha=0.95, fontsize=10)
-
-    plt.tight_layout()
-    fig_path = os.path.join(script_dir, 'benchmark_comparison_implicit_vs_explicit.png')
-    plt.savefig(fig_path, bbox_inches='tight', dpi=300)
-    plt.close()
-    print(f"Comparison figure saved to: {fig_path}")
+        plt.tight_layout()
+        fig_path = os.path.join(script_dir, 'benchmark_comparison_implicit_vs_explicit.png')
+        plt.savefig(fig_path, bbox_inches='tight', dpi=300)
+        plt.close()
+        print(f"Comparison figure saved to: {fig_path}")
 
     print("\n" + "=" * 80)
     print("BENCHMARK COMPLETED SUCCESSFULLY!")
@@ -504,10 +511,18 @@ def run_benchmark(n_samples=50, random_seed=42):
 
 
 if __name__ == '__main__':
-    samples = 100
-    if len(sys.argv) > 1:
-        try:
-            samples = int(sys.argv[1])
-        except ValueError:
-            pass
-    run_benchmark(n_samples=samples)
+    parser = argparse.ArgumentParser(description='Rectangular wing aerodynamic shape optimization benchmark.')
+    parser.add_argument('samples', nargs='?', type=int, default=100, help='Number of LHS samples per formulation')
+    parser.add_argument(
+        '--formulations',
+        nargs='+',
+        default=['ar_area', 'chord_span', 'direct_manipulation'],
+        help="Formulations to benchmark (e.g. ar_area chord_span direct_manipulation)",
+    )
+    parser.add_argument('--seed', type=int, default=42, help='Random seed for LHS')
+    args = parser.parse_args()
+    run_benchmark(
+        n_samples=args.samples,
+        random_seed=args.seed,
+        formulations=args.formulations,
+    )

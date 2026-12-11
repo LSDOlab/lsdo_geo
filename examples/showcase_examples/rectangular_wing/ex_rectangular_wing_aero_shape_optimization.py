@@ -1,6 +1,7 @@
 # region Imports and Setup
 
 from dataclasses import dataclass
+import os
 import csdl_alpha as csdl
 import numpy as np
 import lsdo_function_spaces as lfs
@@ -228,7 +229,8 @@ def build_optimization_model(formulation='chord_span',
     ----------
     formulation : str
         'ar_area' or 'mdf' (implicit method via ParameterizationSolver),
-        'sand' (Simultaneous Analysis and Design with optimizer solving parameterization constraints), or
+        'sand' (Simultaneous Analysis and Design with optimizer solving parameterization constraints),
+        'direct_manipulation' (implicit ParameterizationSolver with pilot point location constraints), or
         'chord_span' (explicit method with direct stretch DVs and constraints).
     obj_scaler : float
         Objective scaling factor for CDi (default 1e3).
@@ -320,6 +322,27 @@ def build_optimization_model(formulation='chord_span',
         chord_coeffs = csdl.expand(chord_stretch_state, (num_ffd_sections,))
         wingspan_coeffs = csdl.concatenate([-span_stretch_state, span_stretch_state])
 
+    elif formulation == 'direct_manipulation':
+        # Formulation 4 (Direct Manipulation): Pilot point coordinates enforced implicitly
+        wing_tip_y_dv = csdl.Variable(shape=(1,), value=np.array([5.0]))
+        root_te_x_dv = csdl.Variable(shape=(1,), value=np.array([1.0]))
+        wt_dv_scaler = dv_scalers.get('wing_tip_y_dv', 1.e-1)
+        rt_dv_scaler = dv_scalers.get('root_te_x_dv', 1.0)
+
+        design_variables: dict[str, DVInfo] = {
+            'wing_tip_y_dv': DVInfo(variable=wing_tip_y_dv, lower=0.5, upper=25.0, scaler=wt_dv_scaler),
+            'root_te_x_dv': DVInfo(variable=root_te_x_dv, lower=0.575, upper=3.0, scaler=rt_dv_scaler),
+        }
+        if include_pitch_dv:
+            design_variables['pitch'] = DVInfo(variable=pitch, lower=-10.0*np.pi/180, upper=15.0*np.pi/180, scaler=pitch_scaler)
+
+        # ParameterizationSolver states
+        chord_stretch_state = csdl.Variable(value=0.0)
+        span_stretch_state = csdl.Variable(value=0.0)
+
+        chord_coeffs = csdl.expand(chord_stretch_state, (num_ffd_sections,))
+        wingspan_coeffs = csdl.concatenate([-span_stretch_state, span_stretch_state])
+
     elif formulation == 'chord_span':
         # Formulation 2 (Explicit): Chord stretch and Span stretch DVs
         chord_stretch_dv = csdl.Variable(shape=(1,), value=np.array([0.0]))
@@ -336,6 +359,9 @@ def build_optimization_model(formulation='chord_span',
 
         chord_coeffs = csdl.expand(chord_stretch_dv, (num_ffd_sections,))
         wingspan_coeffs = csdl.concatenate([-span_stretch_dv, span_stretch_dv])
+
+    else:
+        raise ValueError(f"Unknown formulation '{formulation}'. Expected 'ar_area', 'mdf', 'sand', 'direct_manipulation', or 'chord_span'.")
 
     chord_stretching_b_spline = lfs.Function(
         space=space_of_linear_2_dof_b_splines,
@@ -368,6 +394,9 @@ def build_optimization_model(formulation='chord_span',
     planform_area_geom = wingspan * chord_root
     aspect_ratio_geom = wingspan / chord_root
 
+    wing_tip_pilot_y = geometry.evaluate(leading_edge_right)[1]
+    root_te_pilot_x = geometry.evaluate(trailing_edge_center)[0]
+
     if formulation in ['ar_area', 'mdf']:
         # ParameterizationSolver explicitly enforces geometry to match aspect_ratio and planform_area_dv
         geometry_solver = ParameterizationSolver()
@@ -379,6 +408,22 @@ def build_optimization_model(formulation='chord_span',
         geometric_variables.add_variable(aspect_ratio_geom, aspect_ratio, penalty_value=None)
 
         geometry_solver.evaluate(geometric_variables)
+    elif formulation == 'direct_manipulation':
+        # ParameterizationSolver enforces pilot point coordinates:
+        # 1) y coordinate of the wing tip pilot point
+        # 2) x coordinate of the root chord trailing edge pilot point
+        geometry_solver = ParameterizationSolver()
+        geometry_solver.add_state(chord_stretch_state)
+        geometry_solver.add_state(span_stretch_state)
+
+        geometric_variables = GeometricVariables()
+        geometric_variables.add_variable(wing_tip_pilot_y, wing_tip_y_dv, penalty_value=None)
+        geometric_variables.add_variable(root_te_pilot_x, root_te_x_dv, penalty_value=None)
+
+        geometry_solver.evaluate(geometric_variables)
+
+    wing_tip_pilot_y_solved = geometry.evaluate(leading_edge_right)[1]
+    root_te_pilot_x_solved = geometry.evaluate(trailing_edge_center)[0]
 
     geometry.rotate(rotation_origin=geometry.evaluate(quarter_chord_center), axis_vector=np.array([0., 1., 0.]), angles=pitch, units='radians')
 
@@ -450,7 +495,7 @@ def build_optimization_model(formulation='chord_span',
     if include_cl_constraint:
         CL.set_as_constraint(equals=0.5, scaler=cl_scaler)
 
-    if formulation == 'chord_span':
+    if formulation in ['chord_span', 'direct_manipulation']:
         planform_area.set_as_constraint(equals=10.0, scaler=area_scaler)
         aspect_ratio_calc.set_as_constraint(upper=15.0, scaler=ar_scaler)
     elif formulation == 'sand':
@@ -464,7 +509,8 @@ def build_optimization_model(formulation='chord_span',
 
     additional_outputs_list = [
         Di, L, CL, CDi, Cp, panel_mesh, planform_area, aspect_ratio_calc,
-        dynamic_panel_centers_right, panel_forces_right, planform_area_geom, aspect_ratio_geom
+        dynamic_panel_centers_right, panel_forces_right, planform_area_geom, aspect_ratio_geom,
+        wing_tip_pilot_y_solved, root_te_pilot_x_solved,
     ] + geom_coeffs
 
     jax_sim = csdl.experimental.JaxSimulator(
@@ -489,6 +535,8 @@ def build_optimization_model(formulation='chord_span',
         'chord_root': chord_root,
         'dynamic_panel_centers_right': dynamic_panel_centers_right,
         'panel_forces_right': panel_forces_right,
+        'wing_tip_pilot_y': wing_tip_pilot_y_solved,
+        'root_te_pilot_x': root_te_pilot_x_solved,
     }
 
     return jax_sim, design_variables, outputs_dict, geometry, ffd_block
@@ -665,6 +713,10 @@ if __name__ == '__main__':
             ar_val = float(unscaled_values['aspect_ratio'].item() if hasattr(unscaled_values['aspect_ratio'], 'item') else unscaled_values['aspect_ratio'][0]) if 'aspect_ratio' in unscaled_values else 10.0
             s_val = float(unscaled_values['planform_area_dv'].item() if hasattr(unscaled_values['planform_area_dv'], 'item') else unscaled_values['planform_area_dv'][0]) if 'planform_area_dv' in unscaled_values else 10.0
             dv_str = f"AR={ar_val:.2f}  S={s_val:.2f}"
+        elif formulation == 'direct_manipulation':
+            wt_val = float(unscaled_values['wing_tip_y_dv'].item() if hasattr(unscaled_values['wing_tip_y_dv'], 'item') else unscaled_values['wing_tip_y_dv'][0]) if 'wing_tip_y_dv' in unscaled_values else 5.0
+            rt_val = float(unscaled_values['root_te_x_dv'].item() if hasattr(unscaled_values['root_te_x_dv'], 'item') else unscaled_values['root_te_x_dv'][0]) if 'root_te_x_dv' in unscaled_values else 1.0
+            dv_str = f"tip_y={wt_val:.2f}  root_te_x={rt_val:.2f}"
         elif formulation == 'chord_span':
             ss_val = float(unscaled_values['span_stretch_dv'].item() if hasattr(unscaled_values['span_stretch_dv'], 'item') else unscaled_values['span_stretch_dv'][0]) if 'span_stretch_dv' in unscaled_values else 0.0
             if 'chord_dvs' in unscaled_values:
