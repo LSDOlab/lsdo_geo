@@ -13,8 +13,8 @@ across any subset of the 5 problem variations:
   2. 'cl_implicit_pitch' : Aero shape opt, inner implicit CL == 0.5 pitch trim
   3. 'aerostructural'    : Implicit pitch + aframe beam solver (interior AR optimum)
   4. 'chord_profile'     : Aerostructural + 5-station chord/taper profile
-  5. 'camber_thickness'  : Aerostructural + 8-station chord, 6 camber + 8 thick DVs,
-                           60x60 panel mesh, viscous IBL, Stratford constraints
+  5. 'camber_thickness'  : Aerostructural + 8-station chord, 4 camber + 5 thick DVs,
+                           45x40 panel mesh, viscous IBL, Stratford constraints
 
 Supports per-formulation incremental checkpointing and merging so formulations can
 run sequentially or in parallel processes and be plotted cleanly with `--plot-only`.
@@ -44,11 +44,29 @@ if 'numpy._core' not in sys.modules:
         sys.modules['numpy._core'] = _core
         sys.modules['numpy._core.numeric'] = _core.numeric
 
+
+class _NumpyCompatUnpickler(pickle.Unpickler):
+    """Load NumPy 2.x pickles that reference NumPy 1.x core module paths."""
+
+    def find_class(self, module, name):
+        if module.startswith('numpy._core'):
+            module = module.replace('numpy._core', 'numpy.core', 1)
+        return super().find_class(module, name)
+
+
+def _compat_pickle_load(file, **kwargs):
+    return _NumpyCompatUnpickler(file, **kwargs).load()
+
+
+pickle.load = _compat_pickle_load
+
 script_dir = os.path.dirname(os.path.abspath(__file__))
 if script_dir not in sys.path:
     sys.path.insert(0, script_dir)
 
 from ex_rectangular_wing_variations import (
+    CAMBER_THICKNESS_NUM_CAMBER_ROWS,
+    CAMBER_THICKNESS_NUM_THICKNESS_ROWS,
     VALID_VARIATIONS,
     build_variation_model,
 )
@@ -119,9 +137,9 @@ VARIATION_DEFAULTS = {
     },
     'camber_thickness': {
         'obj_scaler': 1.0e1,
-        'maxiter': 25,
+        'maxiter': 30,
         'solver_acc': 1.0e-5,
-        'num_chord_stations': 8,
+        'num_chord_stations': 5,
     },
 }
 
@@ -195,16 +213,15 @@ def get_lhs_spec(variation: str, formulation: str) -> Dict[str, Any]:
         lhs_blocks.append(('pitch', np.array([2.0 * np.pi / 180.0]), np.array([8.0 * np.pi / 180.0])))
 
     if with_camber_thick:
-        cam_zeros = np.zeros((6, n_st))
-        thk_zeros = np.zeros((8, n_st))
+        cam_zeros = np.zeros((CAMBER_THICKNESS_NUM_CAMBER_ROWS, n_st))
+        thk_zeros = np.zeros((CAMBER_THICKNESS_NUM_THICKNESS_ROWS, n_st))
         baseline_x0['camber_dvs'] = cam_zeros
         baseline_x0['thickness_shape_dvs'] = thk_zeros
-        cam_low = np.full(6 * n_st, -1.5)
-        cam_high = np.full(6 * n_st, 1.5)
-        thk_low = np.full((8, n_st), -10.0)
-        thk_low[-1, :] = 0.0  # TE row non-negative
-        thk_high = np.full((8, n_st), 10.0)
-        thk_high[-1, :] = 5.0
+        cam_low = np.full(CAMBER_THICKNESS_NUM_CAMBER_ROWS * n_st, -1.5)
+        cam_high = np.full(CAMBER_THICKNESS_NUM_CAMBER_ROWS * n_st, 1.5)
+        # The FFD trailing-edge row is fixed and therefore absent from this DV block.
+        thk_low = np.full((CAMBER_THICKNESS_NUM_THICKNESS_ROWS, n_st), -10.0)
+        thk_high = np.full((CAMBER_THICKNESS_NUM_THICKNESS_ROWS, n_st), 10.0)
         lhs_blocks.append(('camber_dvs', cam_low, cam_high))
         lhs_blocks.append(('thickness_shape_dvs', thk_low.ravel(), thk_high.ravel()))
 

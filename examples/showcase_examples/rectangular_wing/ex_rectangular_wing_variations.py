@@ -27,11 +27,11 @@ formulations ('ar_area'/'mdf', 'chord_span', 'sand', 'direct_manipulation'):
 
 5. 'camber_thickness':
    - Same as 'chord_profile', scaled to 8 spanwise stations (15 cubic FFD sections)
-     with 6 camber and 8 thickness shape DVs per station (112 shape DVs total),
-     60x60 panel mesh (7,312 panels), viscous integral boundary layer drag
+     with 4 camber and 5 thickness shape DVs per station (72 shape DVs total),
+     45x40 panel mesh, viscous integral boundary layer drag
      (bwb_viscous_ibl), and Stratford turbulent separation constraints.
    - Direct Manipulation uses 1 wing-tip y pilot point + 8 station trailing-edge x pilot
-     points + 112 airfoil shape DVs.
+     points + 72 airfoil shape DVs.
    - Expected optimum: realistic, attached, cambered/thickness-shaped airfoils.
 """
 
@@ -87,6 +87,18 @@ VALID_FORMULATIONS = (
     'chord_span',
     'sand',
     'direct_manipulation',
+)
+
+PITCH_TRIM_TOLERANCE = 1.e-8
+
+CAMBER_THICKNESS_NUM_CAMBER_ROWS = 4
+CAMBER_THICKNESS_NUM_THICKNESS_ROWS = 5
+CAMBER_THICKNESS_NUM_FFD_CHORDWISE = CAMBER_THICKNESS_NUM_CAMBER_ROWS + 2
+CAMBER_THICKNESS_MESH_SPAN_STATIONS = 35
+CAMBER_THICKNESS_MESH_CHORD_PANELS = 40
+CAMBER_THICKNESS_MESH_FILE = (
+    f'rectangular_wing_naca0012_{CAMBER_THICKNESS_MESH_SPAN_STATIONS}sect_'
+    f'{CAMBER_THICKNESS_MESH_CHORD_PANELS}chord.msh'
 )
 
 
@@ -526,13 +538,13 @@ def build_variation_model(
         mesh_file = 'rectangular_wing_naca0012_10ar.msh'
         speed_val = cruise_speed_val
     else:  # 'camber_thickness'
-        num_chord_stations = 8
-        num_ffd_sections = 15
-        num_ffd_chordwise = 8  # 6 interior camber rows + 8 thickness rows (with blunt/free TE row)
+        num_chord_stations = 5
+        num_ffd_sections = 9
+        num_ffd_chordwise = CAMBER_THICKNESS_NUM_FFD_CHORDWISE
         ffd_degree_spanwise = 3
         ffd_degree_chordwise = 2
-        num_spanwise_cp_target = 25
-        mesh_file = 'rectangular_wing_naca0012_60sect_60chord.msh'
+        num_spanwise_cp_target = 15
+        mesh_file = CAMBER_THICKNESS_MESH_FILE
         speed_val = cruise_speed_val
 
     assets = _load_base_assets(
@@ -630,7 +642,7 @@ def build_variation_model(
             taper_control_points = csdl.Variable(shape=(num_chord_stations - 1,), value=np.ones(num_chord_stations - 1))
             aspect_ratio = csdl.Variable(shape=(1,), value=np.array([10.0]))
             design_variables['taper_control_points'] = DVInfo(
-                variable=taper_control_points, lower=0.15, upper=2.0, scaler=1.0
+                variable=taper_control_points, lower=0.15, upper=1.0, scaler=1.0
             )
             design_variables['aspect_ratio'] = DVInfo(
                 variable=aspect_ratio, lower=2.0, upper=15.0, scaler=1.e-1
@@ -646,7 +658,7 @@ def build_variation_model(
             chord_stretch_states = csdl.Variable(shape=(num_chord_stations,), value=np.zeros(num_chord_stations))
             span_stretch_state = csdl.Variable(shape=(1,), value=np.array([0.0]))
             design_variables['taper_control_points'] = DVInfo(
-                variable=taper_control_points, lower=0.15, upper=2.0, scaler=1.0
+                variable=taper_control_points, lower=0.15, upper=1.0, scaler=1.0
             )
             design_variables['aspect_ratio'] = DVInfo(
                 variable=aspect_ratio, lower=2.0, upper=15.0, scaler=1.e-1
@@ -699,8 +711,10 @@ def build_variation_model(
     # 2. CAMBER & THICKNESS SHAPE DESIGN VARIABLES (VARIATION 5 ONLY)
     # -------------------------------------------------------------------------
     if with_camber_thickness:
-        num_camber_rows = num_ffd_chordwise - 2  # 6 camber DVs per station
-        num_thick_rows = num_ffd_chordwise       # 8 thickness DVs per station (6 + 8 = 14 -> 112 shape DVs over 8 stations)
+        num_camber_rows = CAMBER_THICKNESS_NUM_CAMBER_ROWS
+        num_thick_rows = CAMBER_THICKNESS_NUM_THICKNESS_ROWS
+        if num_camber_rows != num_ffd_chordwise - 2 or num_thick_rows != num_ffd_chordwise - 1:
+            raise ValueError('Camber/thickness FFD row counts must leave a fixed trailing-edge row.')
         camber_max_percent = 6.0
         camber_dvs = csdl.Variable(
             shape=(num_camber_rows, num_chord_stations),
@@ -716,9 +730,8 @@ def build_variation_model(
 
         thick_shape_lower = np.full((num_thick_rows, num_chord_stations), -45.0)
         thick_shape_lower[0, :] = -10.0   # protect leading edge
-        thick_shape_lower[-1, :] = 0.0    # protect sharp trailing edge from negative thickness
         thick_shape_upper = np.full((num_thick_rows, num_chord_stations), 50.0)
-        thick_shape_upper[-1, :] = 10.0   # limit trailing-edge bluntness
+        # The last FFD chordwise row is fixed, so trailing-edge thickness is not a DV.
         thickness_shape_dvs = csdl.Variable(
             shape=(num_thick_rows, num_chord_stations),
             value=np.zeros((num_thick_rows, num_chord_stations)),
@@ -968,16 +981,15 @@ def build_variation_model(
     Cp = outputs['Cp']
 
     if use_implicit_pitch:
-        pitch_solver = csdl.nonlinear_solvers.GaussSeidel(
+        pitch_solver = csdl.nonlinear_solvers.Newton(
             name='pitch_trim_solver',
-            tolerance=1.e-6,
+            tolerance=PITCH_TRIM_TOLERANCE,
             max_iter=25,
             print_status=False,
         )
         pitch_solver.add_state(
             pitch,
             CL - 0.5,
-            state_update=pitch - (CL - 0.5) / 5.0,
         )
         pitch_solver.run()
 
@@ -1047,8 +1059,10 @@ def build_variation_model(
         frame = aframe.Frame(beams=[beam])
         frame.solve()
         disp = frame.displacement['wing_spar']
-        tip_deflection = csdl.norm(disp[0, 0:3])
-        tip_deflection.set_as_constraint(upper=max_tip_disp, scaler=disp_scaler)
+        # tip_deflection = csdl.norm(disp[0, 0:3])
+        tip_deflection = disp[0, 2]
+        # tip_deflection.set_as_constraint(upper=max_tip_disp, scaler=disp_scaler)
+        tip_deflection.set_as_constraint(equals=max_tip_disp, scaler=disp_scaler)
 
     # -------------------------------------------------------------------------
     # 6. VISCOUS BOUNDARY LAYER & STRATFORD SEPARATION (VARIATION 5)

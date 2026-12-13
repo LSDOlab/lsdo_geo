@@ -4,9 +4,9 @@ Lift-Plus-Cruise Design Space Exploration Figure Generator
 Generates a publication-quality multi-panel figure for the ASME Journal of
 Mechanical Design (JMD) paper showing the NASA Lift-Plus-Cruise geometry
 benchmark under various design configurations:
-  (a) Baseline Configuration (Nominal design)
-  (b) Extended Tail Moment Arm (+35% moment arm stretch)
-  (c) Increased Wing Aspect Ratio (+32% span stretch)
+  (a) Extended Tail Moment Arm (+40% moment arm stretch)
+  (b) Increased Aspect Ratio (identity span-stretch cost matrix)
+  (c) Increased Aspect Ratio (inner span-stretch cost x100)
   (d) Decreased Wing AR (Without Inequalities) -> Rotor overlap & fuselage clash
   (e) Decreased Wing AR (With Inequalities)    -> Clearance enforced, rotors shrink
   (f) Latin Hypercube Sample (Representative point from 100-sample benchmark)
@@ -44,7 +44,8 @@ if LPC_DIR not in sys.path:
 # Ensure JAX runs on CPU
 os.environ["JAX_PLATFORMS"] = "cpu"
 
-def load_lpc_model():
+
+def load_lpc_model(include_parameterization_solver=False):
     """
     Loads the Lift-Plus-Cruise geometry model, FFD blocks, and sectional
     parameterizations from lsdo_geo's canonical example up to the solver definition.
@@ -54,14 +55,84 @@ def load_lpc_model():
         raise FileNotFoundError(f"Cannot find LPC script at {cad_script}")
 
     with open(cad_script, "r") as f:
-        # Read the geometric parameterization definitions (lines 1 to 410)
-        code = f.readlines()[:410]
+        source = f.read()
+    if include_parameterization_solver:
+        # Load through target geometry constraints, stopping before the example's
+        # default baseline solver evaluation so the caller can set the AR target
+        # and span-state costs first.
+        code = source.split("# Baseline solve evaluation", maxsplit=1)[0]
+    else:
+        # Direct-deformation panels only need the CAD model and FFD definitions.
+        code = "".join(source.splitlines(keepends=True)[:410])
 
     env = {"__file__": cad_script, "__name__": "__main__"}
     print("Initializing Lift-Plus-Cruise CAD model and FFD volumes...")
     exec("".join(code), env)
     print("LPC geometry model loaded successfully.")
     return env
+
+
+def collect_component_meshes(components):
+    """Evaluate and copy all component meshes for the current geometry state."""
+    component_meshes = {}
+    for comp, _, _ in components:
+        meshes = []
+        for elem in comp.plot(show=False):
+            mesh = elem["mesh"] if isinstance(elem, dict) and "mesh" in elem else elem
+            if mesh is not None:
+                meshes.append(mesh.copy())
+        component_meshes[comp.name] = meshes
+    return component_meshes
+
+
+def solve_high_ar_configuration(inner_span_cost, outer_span_cost=1.0,
+                                target_aspect_ratio=20.0):
+    """Run the example's ParameterizationSolver for one increased-AR case.
+
+    The target wing area and taper remain at their baseline values; only the
+    aspect-ratio target is raised. All state costs retain their example defaults
+    except the two wing span-stretch costs set here.
+    """
+    env = load_lpc_model(include_parameterization_solver=True)
+    env["wing_ar_dv"].value = np.full(env["wing_ar_dv"].shape, target_aspect_ratio)
+
+    span_costs = {
+        "wing_inner_span_stretch": inner_span_cost,
+        "wing_outer_span_stretch": outer_span_cost,
+    }
+    found_span_states = set()
+    for state_info in env["parameterization_solver"].states:
+        state_name = state_info.state.name
+        if state_name in span_costs:
+            state_info.cost = span_costs[state_name]
+            found_span_states.add(state_name)
+    if found_span_states != set(span_costs):
+        raise RuntimeError(
+            "The LPC parameterization model is missing one or more wing span-stretch states."
+        )
+
+    env["parameterization_solver"].evaluate(env["geometric_variables"])
+    actual_ar = float(np.asarray(env["wing_ar_comp"].value).reshape(-1)[0])
+    if not np.isfinite(actual_ar) or abs(actual_ar - target_aspect_ratio) > 1e-2:
+        raise RuntimeError(
+            "ParameterizationSolver did not meet the requested wing aspect ratio: "
+            f"target={target_aspect_ratio:.4f}, computed={actual_ar:.4f}."
+        )
+    inner_state = float(np.asarray(env["wing_inner_span_stretch"].value).reshape(-1)[0])
+    outer_state = float(np.asarray(env["wing_outer_span_stretch"].value).reshape(-1)[0])
+    print(
+        "  ParameterizationSolver result: "
+        f"AR={actual_ar:.4f}, inner span stretch={inner_state:.4f} m "
+        f"(cost {inner_span_cost:g}), outer span stretch={outer_state:.4f} m "
+        f"(cost {outer_span_cost:g})"
+    )
+
+    solved_components, _ = build_component_lists(env)
+    component_meshes = collect_component_meshes(solved_components)
+    recorder = env.get("recorder")
+    if recorder is not None:
+        recorder.stop()
+    return component_meshes
 
 
 def build_component_lists(env):
@@ -301,24 +372,24 @@ def generate_panels(grid_mode="2x3", cache_dir="figures/lpc_panels", force_rerun
 
     panel_configs = [
         {
-            "id": "panel_a_baseline",
-            "title": "(a) Baseline Configuration",
-            "desc": "Nominal reference design ($S=209.7\\,\\mathrm{m}^2$, $\\mathrm{AR}=12.16$, $l_{\\mathrm{tail}}=17.18\\,\\mathrm{m}$)",
-            "params": dict(tail_ext=0.0, inner_span_stretch=0.0, outer_span_stretch=0.0, rotor_radius_stretch=0.0),
-            "show_ghost": False,
-        },
-        {
-            "id": "panel_b_tail_ext",
-            "title": "(b) Extended Tail Moment Arm",
+            "id": "panel_a_tail_ext",
+            "title": "(a) Extended Tail Moment Arm",
             "desc": "$+40\\%$ tail moment arm ($l_{\\mathrm{tail}}=25.37\\,\\mathrm{m}$), translating tail cone & empennage",
             "params": dict(tail_ext=7.25, inner_span_stretch=0.0, outer_span_stretch=0.0, rotor_radius_stretch=0.0),
             "show_ghost": True,
         },
         {
-            "id": "panel_c_high_ar",
-            "title": "(c) Increased Aspect Ratio",
-            "desc": "High aspect ratio ($\\mathrm{AR}=20.0$, $+28\\%$ span stretch at constant area)",
-            "params": dict(tail_ext=0.0, inner_span_stretch=7.13, outer_span_stretch=7.13, rotor_radius_stretch=0.0),
+            "id": "panel_b_high_ar_solver_w_identity",
+            "title": "(b) Increased AR (W=I)",
+            "desc": "Aspect ratio targeted to 20 at baseline wing area and taper, with unit costs on both span-stretch states",
+            "span_stretch_costs": (1.0, 1.0),
+            "show_ghost": True,
+        },
+        {
+            "id": "panel_c_high_ar_solver_inner_cost_100x",
+            "title": "(c) Increased AR (Inner Cost ×100)",
+            "desc": "Same AR, area, and taper targets as (b), with a 100× cost on inner span stretch",
+            "span_stretch_costs": (100.0, 1.0),
             "show_ghost": True,
         },
         {
@@ -347,7 +418,7 @@ def generate_panels(grid_mode="2x3", cache_dir="figures/lpc_panels", force_rerun
     ]
 
     if grid_mode == "2x2":
-        selected_configs = [panel_configs[0], panel_configs[1], panel_configs[3], panel_configs[4]]
+        selected_configs = [panel_configs[0], panel_configs[1], panel_configs[2], panel_configs[4]]
     elif grid_mode == "3x3":
         # Additional 3 diverse LHS / parametric designs
         panel_configs.extend([
@@ -418,11 +489,16 @@ def generate_panels(grid_mode="2x3", cache_dir="figures/lpc_panels", force_rerun
         raw_path = os.path.join(cache_dir, f"{cfg['id']}_raw.png")
         raw_paths.append(raw_path)
 
+    # The manual showcase panels use the lightweight direct deformation path.
+    # Render them before creating the separate full solver recorders below.
+    direct_configs = [cfg for cfg in selected_configs if "span_stretch_costs" not in cfg]
+    for idx, cfg in enumerate(direct_configs):
+        raw_path = os.path.join(cache_dir, f"{cfg['id']}_raw.png")
         if os.path.exists(raw_path) and not force_rerun:
-            print(f"[{idx+1}/{len(selected_configs)}] Using cached raw: {cfg['title']}")
+            print(f"Using cached raw: {cfg['title']}")
             continue
 
-        print(f"[{idx+1}/{len(selected_configs)}] Rendering: {cfg['title']}...")
+        print(f"Rendering: {cfg['title']}...")
         reset_to_baseline(components, orig_coeffs)
 
         if cfg.get("use_lhs_ineq_pkl", False) and lhs_data is not None:
@@ -433,16 +509,44 @@ def generate_panels(grid_mode="2x3", cache_dir="figures/lpc_panels", force_rerun
         else:
             apply_deformation(env, orig_coeffs, **cfg["params"])
 
-        # Capture deformed meshes per component
-        comp_deformed_meshes = {}
-        for comp, col, name in components:
-            meshes = []
-            for elem in comp.plot(show=False):
-                m = elem["mesh"] if isinstance(elem, dict) and "mesh" in elem else elem
-                if m is not None:
-                    meshes.append(m)
-            comp_deformed_meshes[comp.name] = meshes
+        comp_deformed_meshes = collect_component_meshes(components)
 
+        render_configuration(
+            camera_pos=camera_pos,
+            comp_ghost_meshes=comp_ghost_meshes,
+            comp_deformed_meshes=comp_deformed_meshes,
+            components=components,
+            output_image_path=raw_path,
+            show_ghost=cfg["show_ghost"],
+            deformed_color=deformed_color,
+            ghost_color=ghost_color,
+            ghost_opacity=ghost_opacity,
+            ambient=ambient,
+            diffuse=diffuse,
+            specular=specular,
+        )
+
+    base_recorder = env.get("recorder")
+    if base_recorder is not None:
+        base_recorder.stop()
+
+    # These two panels use the actual LPC ParameterizationSolver. Each case is
+    # evaluated from a fresh baseline model so the two cost matrices are
+    # compared at identical AR/area/taper targets.
+    solver_configs = [cfg for cfg in selected_configs if "span_stretch_costs" in cfg]
+    for cfg in solver_configs:
+        raw_path = os.path.join(cache_dir, f"{cfg['id']}_raw.png")
+        if os.path.exists(raw_path) and not force_rerun:
+            print(f"Using cached raw: {cfg['title']}")
+            continue
+
+        print(f"Rendering with ParameterizationSolver: {cfg['title']}...")
+        inner_cost, outer_cost = cfg["span_stretch_costs"]
+        comp_deformed_meshes = solve_high_ar_configuration(
+            inner_span_cost=inner_cost,
+            outer_span_cost=outer_cost,
+            target_aspect_ratio=20.0,
+        )
         render_configuration(
             camera_pos=camera_pos,
             comp_ghost_meshes=comp_ghost_meshes,
