@@ -454,6 +454,7 @@ def _load_base_assets(
             scale_factor=1.0,
             num_drag_strips=num_drag_strips,
             y_drag_centers=y_drag_centers_init,
+            exclude_tip_junction=True,
         )
         stratford_topology = build_stratford_topology(
             points=points_orig,
@@ -1061,8 +1062,7 @@ def build_variation_model(
         disp = frame.displacement['wing_spar']
         # tip_deflection = csdl.norm(disp[0, 0:3])
         tip_deflection = disp[0, 2]
-        # tip_deflection.set_as_constraint(upper=max_tip_disp, scaler=disp_scaler)
-        tip_deflection.set_as_constraint(equals=max_tip_disp, scaler=disp_scaler)
+        tip_deflection.set_as_constraint(upper=max_tip_disp, scaler=disp_scaler)
 
     # -------------------------------------------------------------------------
     # 6. VISCOUS BOUNDARY LAYER & STRATFORD SEPARATION (VARIATION 5)
@@ -1111,7 +1111,8 @@ def build_variation_model(
             stratford_topology=assets['stratford_topology'],
             rho_smooth_max=40.0,
             cp_unclipped_node0=cp_uncut_node0,
-            check_lower_surface=True,
+            check_lower_surface=False,
+            te_cusp_frac=0.92,
         )
         dv_stratford_constraints = stratford_results['dv_stratford_constraints']
         max_stratford = stratford_results['max_stratford']

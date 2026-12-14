@@ -119,6 +119,8 @@ class ParameterizationSolver:
         quadratic_objective_linear_constraints: bool = False,
         assembly: Optional[Union[Assembly, lfs.FunctionNetwork]] = None,
         geometry: Optional[Geometry] = None,
+        line_search: Optional[bool] = None,
+        line_search_c1: Optional[float] = None,
     ) -> None:
         self.constant_kkt = constant_kkt
         # constant_kkt takes precedence over quadratic_objective_linear_constraints
@@ -133,6 +135,8 @@ class ParameterizationSolver:
         else:
             self.optimizer = NewtonOptimizer(
                 quadratic_objective_linear_constraints=self.quadratic_objective_linear_constraints,
+                line_search=line_search,
+                line_search_c1=line_search_c1,
             )
         self.states : list[State] = []
         self.inner_parameterization_map = inner_parameterization_map
@@ -269,7 +273,8 @@ class ParameterizationSolver:
                                   linear_penalty_factor:Optional[Union[float,npt.NDArray[np.float64],csdl.Variable]]=None,
                                   linear_activation_factor:Union[float,npt.NDArray[np.float64],csdl.Variable]=10., 
                                   quadratic_penalty_factor:Optional[Union[float,npt.NDArray[np.float64],csdl.Variable]]=None,
-                                  quadratic_activation_factor:Union[float,npt.NDArray[np.float64],csdl.Variable]=10.):
+                                  quadratic_activation_factor:Union[float,npt.NDArray[np.float64],csdl.Variable]=10.,
+                                  log_barrier_factor:Optional[Union[float,npt.NDArray[np.float64],csdl.Variable]]=None):
         '''
         Add an inequality constraint to the parameterization problem.
 
@@ -287,8 +292,17 @@ class ParameterizationSolver:
             If not None, the penalty is the scaling factor for a quadratic penalty term. The quadratic penalty term is activated in the infeasible region using softplus smoothing.
         quadratic_activation_factor : Union[float,npt.NDArray[np.float64],csdl.Variable], optional
             The activation factor for the quadratic penalty term, by default 10. The larger this number, the sharper the (mellowmax) activation. This is a positive number and infinity corresponds to ReLU activation.
+        log_barrier_factor : Union[float,npt.NDArray[np.float64],csdl.Variable], optional
+            The barrier parameter mu > 0 for the log-barrier term -mu * sum(log(-constraint)), by default None.
         '''
-        self.optimization.add_inequality_constraint(constraint, linear_penalty_factor=linear_penalty_factor, quadratic_penalty_factor=quadratic_penalty_factor, linear_activation_factor=linear_activation_factor, quadratic_activation_factor=quadratic_activation_factor)
+        self.optimization.add_inequality_constraint(
+            constraint,
+            linear_penalty_factor=linear_penalty_factor,
+            quadratic_penalty_factor=quadratic_penalty_factor,
+            linear_activation_factor=linear_activation_factor,
+            quadratic_activation_factor=quadratic_activation_factor,
+            log_barrier_factor=log_barrier_factor,
+        )
 
 
     def add_state(self, state:csdl.Variable, initial_value:Optional[Union[csdl.Variable,npt.NDArray[np.float64]]]=None, 

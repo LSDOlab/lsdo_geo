@@ -45,18 +45,36 @@ plt.rcParams.update({
     'lines.linewidth': 1.2,
 })
 
+def _pick_existing(*candidates):
+    for p in candidates:
+        if os.path.exists(p):
+            return p
+    return candidates[0]
+
+
 def load_all_benchmark_data():
     base_dir = os.path.dirname(os.path.abspath(__file__))
     
     paths = {
-        'uav': os.path.join(base_dir, 'laser_powered_uav', 'laser_powered_uav_lhs_timing_results.pkl'),
-        'quadruped_robot': (
-            os.path.join(base_dir, 'quadruped_robot', 'quadruped_robot_lhs_timing_results.pkl')
-            if os.path.exists(os.path.join(base_dir, 'quadruped_robot', 'quadruped_robot_lhs_timing_results.pkl'))
-            else os.path.join(base_dir, 'quadruped_robot', 'robot_dog_lhs_timing_results.pkl')
+        'uav': _pick_existing(
+            os.path.join(base_dir, 'laser_powered_uav', 'laser_powered_uav_with_graph_transform_lhs_timing_results.pkl'),
+            os.path.join(base_dir, 'laser_powered_uav', 'laser_powered_uav_lhs_timing_results.pkl'),
         ),
-        'lpc_eq': os.path.join(base_dir, 'lift_plus_cruise', 'lift_plus_cruise_lhs_timing_results.pkl'),
-        'lpc_ineq': os.path.join(base_dir, 'lift_plus_cruise', 'lift_plus_cruise_with_inequalities_lhs_timing_results.pkl'),
+        'quadruped_robot': _pick_existing(
+            os.path.join(base_dir, 'quadruped_robot', 'quadruped_robot_with_graph_transform_lhs_timing_results.pkl'),
+            os.path.join(base_dir, 'quadruped_robot', 'quadruped_robot_lhs_timing_results.pkl'),
+            os.path.join(base_dir, 'quadruped_robot', 'robot_dog_lhs_timing_results.pkl'),
+        ),
+        'lpc_eq': _pick_existing(
+            os.path.join(base_dir, 'lift_plus_cruise', 'lift_plus_cruise_with_graph_transform_lhs_timing_results.pkl'),
+            os.path.join(base_dir, 'lift_plus_cruise', 'lift_plus_cruise_lhs_timing_results.pkl'),
+        ),
+        'lpc_ineq': _pick_existing(
+            os.path.join(base_dir, 'lift_plus_cruise', 'lift_plus_cruise_with_inequalities_log_barrier_with_graph_transform_lhs_timing_results.pkl'),
+            os.path.join(base_dir, 'lift_plus_cruise', 'lift_plus_cruise_with_inequalities_log_barrier_lhs_timing_results.pkl'),
+            os.path.join(base_dir, 'lift_plus_cruise', 'lift_plus_cruise_with_inequalities_with_graph_transform_lhs_timing_results.pkl'),
+            os.path.join(base_dir, 'lift_plus_cruise', 'lift_plus_cruise_with_inequalities_lhs_timing_results.pkl'),
+        ),
     }
     
     data = {}
@@ -182,43 +200,60 @@ def draw_iterations_panel(ax, cases):
     all_iters = np.concatenate([c['iters'] for c in cases])
     min_iter = int(np.min(all_iters))
     max_iter = int(np.max(all_iters))
-    possible_iters = np.arange(min_iter, max_iter + 1)
-    bar_width = 0.19
-    
+    tail_cutoff = 10
+
+    if max_iter > tail_cutoff + 1:
+        single_iters = np.arange(min_iter, tail_cutoff + 1)
+        x_positions = np.concatenate([single_iters.astype(float), [float(tail_cutoff) + 1.25]])
+        x_labels = [str(k) for k in single_iters] + [f"{tail_cutoff + 1}–{max_iter}"]
+        has_tail_bin = True
+    else:
+        single_iters = np.arange(min_iter, max_iter + 1)
+        x_positions = single_iters.astype(float)
+        x_labels = [str(k) for k in single_iters]
+        has_tail_bin = False
+
+    bar_width = 0.20
+
     for i, case in enumerate(cases):
         iters = case['iters']
-        n_tot = len(iters)
         c = case['color']
-        
-        counts = []
-        for k in possible_iters:
-            cnt = int(np.sum(iters == k))
-            counts.append(cnt)
-            
-        x_offsets = possible_iters + (i - 1.5) * bar_width
+
+        counts = [int(np.sum(iters == k)) for k in single_iters]
+        if has_tail_bin:
+            counts.append(int(np.sum(iters > tail_cutoff)))
+
+        x_offsets = x_positions + (i - 1.5) * bar_width
         bars = ax.bar(
             x_offsets, counts, width=bar_width * 0.88,
             color=c, label=case['short_label'], alpha=0.88, edgecolor='black', linewidth=0.8, zorder=3
         )
-        
+
         # Add text labels above non-zero bars
         for bar, cnt in zip(bars, counts):
             if cnt > 0:
                 ax.text(
                     bar.get_x() + bar.get_width() / 2.0, cnt + 1.6,
                     str(cnt),
-                    ha='center', va='bottom', fontsize=7.0, fontweight='bold', color=c
+                    ha='center', va='bottom', fontsize=7.5, fontweight='bold', color=c
                 )
 
-    ax.set_xticks(possible_iters)
-    ax.set_xticklabels([str(k) for k in possible_iters], fontsize=10)
+    if has_tail_bin:
+        sep_x = float(tail_cutoff) + 0.625
+        ax.axvline(sep_x, ymin=0.0, ymax=0.35, color='#888888', linestyle=':', linewidth=1.1, zorder=1)
+
+    ax.set_xticks(x_positions)
+    ax.set_xticklabels(x_labels, fontsize=9.5)
     ax.set_xlabel('Newton solver iterations to convergence', fontsize=11)
     ax.set_ylabel('Number of sample evaluations', fontsize=11)
-    ax.set_ylim(0, 100)
+    ax.set_ylim(0, 108)
     ax.grid(axis='y', linestyle='--', alpha=0.35, color='#b0b0b0')
     ax.spines['top'].set_visible(False)
     ax.spines['right'].set_visible(False)
-    ax.legend(loc='upper left', frameon=True, facecolor='white', edgecolor='#d0d0d0', framealpha=0.92, fontsize=8.0)
+    ax.legend(
+        loc='upper right', bbox_to_anchor=(0.98, 0.81),
+        frameon=True, facecolor='white', edgecolor='#d0d0d0', framealpha=0.92, fontsize=8.0,
+    )
 
     # Unitless convergence watermark / annotation
     ax.text(

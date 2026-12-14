@@ -568,6 +568,74 @@ def test_constant_kkt_requires_inner_parameterization_map():
         solver.evaluate(gv)
 
 
+def test_parameterization_solver_log_barrier_backtracking_inline():
+    """
+    Verifies log-barrier inequality constraint with automatic NaN-backtracking line search
+    in inline mode, starting from a feasible point where a full Newton step overshoots
+    into the infeasible region (x > 1 -> log(1 - x) = NaN).
+    """
+    recorder = csdl.Recorder(inline=True)
+    recorder.start()
+
+    target = csdl.Variable(value=np.array([2.0]), name="target")
+    x = csdl.Variable(value=np.array([0.0]), name="x")
+    solver = lg.ParameterizationSolver()
+    solver.add_state(x, cost=0.0)
+
+    gv = lg.GeometricVariables()
+    gv.add_variable(computed_value=x, desired_value=target, penalty_value=1.0)
+
+    mu = 1e-3
+    solver.add_inequality_constraint(x - 1.0, log_barrier_factor=mu)
+    solver.evaluate(gv)
+    recorder.stop()
+
+    assert solver.optimizer.solver.line_search is True
+    assert x.value[0] < 1.0
+    # 2*(x - 2) + mu/(1 - x) = 0 -> x = 1.5 - 0.5*sqrt(1 + 2*mu) ~ 0.99950025
+    expected_x = 1.5 - 0.5 * np.sqrt(1.0 + 2.0 * mu)
+    np.testing.assert_allclose(x.value, np.array([expected_x]), atol=1e-7)
+
+
+def test_parameterization_solver_log_barrier_backtracking_jax_and_totals():
+    """
+    Verifies log-barrier inequality constraint with NaN-backtracking line search in JAX mode,
+    across both active and inactive target regimes, including total derivatives.
+    """
+    from csdl_alpha.backends.jax.jax_simulator import JaxSimulator
+
+    recorder = csdl.Recorder(inline=True)
+    recorder.start()
+
+    target = csdl.Variable(value=np.array([2.0]), name="target")
+    x = csdl.Variable(value=np.array([0.0]), name="x")
+    solver = lg.ParameterizationSolver()
+    solver.add_state(x, cost=0.0)
+
+    gv = lg.GeometricVariables()
+    gv.add_variable(computed_value=x, desired_value=target, penalty_value=1.0)
+
+    mu = 1e-3
+    solver.add_inequality_constraint(x - 1.0, log_barrier_factor=mu)
+    solver.evaluate(gv)
+    recorder.stop()
+
+    sim = JaxSimulator(recorder, additional_inputs=[target], additional_outputs=[x])
+
+    for t_val in (2.0, 5.0, -3.0):
+        sim[target] = np.array([t_val])
+        sim.run()
+        # Solve 2*(x - t) + mu/(1 - x) = 0 with x < 1:
+        # 2x^2 - 2(1 + t)x + (2t - mu) = 0 => x = ((1+t) - sqrt((1-t)^2 + 2*mu)) / 2
+        expected_x = 0.5 * ((1.0 + t_val) - np.sqrt((1.0 - t_val) ** 2 + 2.0 * mu))
+        assert sim[x][0] < 1.0
+        np.testing.assert_allclose(sim[x], np.array([expected_x]), atol=1e-7)
+
+    sim[target] = np.array([2.0])
+    sim.run()
+    sim.check_totals(step_size=1e-6, raise_on_error=True)
+
+
 
 
 

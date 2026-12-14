@@ -85,6 +85,7 @@ def build_ibl_mesh_topology(
     scale_factor: float = 1.0,
     num_drag_strips: int = 100,
     y_drag_centers: np.ndarray | None = None,
+    exclude_tip_junction: bool = False,
 ) -> Dict[str, Any]:
     """Construct immutable static topology index maps and interpolation matrices.
     
@@ -101,6 +102,10 @@ def build_ibl_mesh_topology(
     y_drag_centers : np.ndarray, optional
         Precomputed spanwise drag strip center coordinates. If None, derived from
         the full span of station_span_y.
+    exclude_tip_junction : bool, optional
+        When True and at least 4 span stations exist, drop the outermost panel
+        strip immediately abutting the closed tip-cap corner so low-order panel
+        junction Cp spikes do not corrupt Squire-Young / IBL drag.
         
     Returns
     -------
@@ -124,6 +129,8 @@ def build_ibl_mesh_topology(
     dominant_station_quads = int(np.max(counts))
     n_half = dominant_station_quads // 2
     station_ys = unique_y[counts == dominant_station_quads]
+    if exclude_tip_junction and len(station_ys) >= 4:
+        station_ys = station_ys[:-1]
     num_stations = len(station_ys)
     if num_stations < 2:
         raise ValueError(

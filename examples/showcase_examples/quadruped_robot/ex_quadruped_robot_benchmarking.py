@@ -70,6 +70,9 @@ def enable_iteration_tracking():
 
 enable_iteration_tracking()
 
+USE_GRAPH_TRANSFORMATION = os.environ.get("BENCH_USE_GRAPH_TRANSFORMATION", "True").lower() in ("true", "1", "yes")
+os.environ["QUADRUPED_USE_GRAPH_TRANSFORMATION"] = str(USE_GRAPH_TRANSFORMATION)
+
 # Add script directory to sys.path
 script_dir = os.path.dirname(os.path.abspath(__file__))
 if script_dir not in sys.path:
@@ -222,12 +225,15 @@ results_dict = {
     "std_ms": float(np.std(timings_ms)),
     "mean_iterations": float(np.mean(iterations_arr)),
     "median_iterations": int(np.median(iterations_arr)),
+    "use_graph_transformation": USE_GRAPH_TRANSFORMATION,
 }
 
-pkl_filename = os.path.join(script_dir, "quadruped_robot_lhs_timing_results.pkl")
+gt_suffix = "_with_graph_transform" if USE_GRAPH_TRANSFORMATION else ""
+pkl_filename = os.path.join(script_dir, f"quadruped_robot{gt_suffix}_lhs_timing_results.pkl")
 with open(pkl_filename, "wb") as f:
     pickle.dump(results_dict, f)
-with open(os.path.join(script_dir, "robot_dog_lhs_timing_results.pkl"), "wb") as f:
-    pickle.dump(results_dict, f)
+if not USE_GRAPH_TRANSFORMATION:
+    with open(os.path.join(script_dir, "robot_dog_lhs_timing_results.pkl"), "wb") as f:
+        pickle.dump(results_dict, f)
 print(f"\nResults successfully cached to '{pkl_filename}'")
 

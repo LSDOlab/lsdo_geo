@@ -290,6 +290,7 @@ class InequalityConstraint:
     linear_activation_factor:Union[float,npt.NDArray[np.float64],csdl.Variable]=10.
     quadratic_penalty_factor:Optional[Union[float,npt.NDArray[np.float64],csdl.Variable]]=None
     quadratic_activation_factor:Union[float,npt.NDArray[np.float64],csdl.Variable]=10.
+    log_barrier_factor:Optional[Union[float,npt.NDArray[np.float64],csdl.Variable]]=None
 
 @dataclass
 class StateResidualPair:
@@ -356,7 +357,8 @@ class Optimization:
                                   linear_penalty_factor:Optional[Union[float,npt.NDArray[np.float64],csdl.Variable]]=None,
                                   linear_activation_factor:Union[float,npt.NDArray[np.float64],csdl.Variable]=10.,
                                   quadratic_penalty_factor:Optional[Union[float,npt.NDArray[np.float64],csdl.Variable]]=None,
-                                  quadratic_activation_factor:Union[float,npt.NDArray[np.float64],csdl.Variable]=10.):
+                                  quadratic_activation_factor:Union[float,npt.NDArray[np.float64],csdl.Variable]=10.,
+                                  log_barrier_factor:Optional[Union[float,npt.NDArray[np.float64],csdl.Variable]]=None):
         '''
         Add an inequality constraint to the optimization problem.
 
@@ -372,12 +374,16 @@ class Optimization:
             The quadratic penalty factor for the constraint (with softplus smoothing), by default None. If None, no quadratic penalty is used.
         quadratic_activation_factor : Union[float,np.ndarray,csdl.Variable], optional
             The quadratic activation factor for the constraint (with softplus smoothing), by default 10.
+        log_barrier_factor : Union[float,np.ndarray,csdl.Variable], optional
+            The barrier parameter mu > 0 for the log-barrier term -mu * sum(log(-C(x))), by default None.
+            When provided, C(x) < 0 must hold strictly at initial/trial points and no multiplier state is added.
         '''
         constraint_object = InequalityConstraint(constraint=constraint,
                                                   linear_penalty_factor=linear_penalty_factor,
                                                   linear_activation_factor=linear_activation_factor,
                                                   quadratic_penalty_factor=quadratic_penalty_factor,
-                                                  quadratic_activation_factor=quadratic_activation_factor)
+                                                  quadratic_activation_factor=quadratic_activation_factor,
+                                                  log_barrier_factor=log_barrier_factor)
         self.inequality_constraints.append(constraint_object)
 
     def compute_lagrangian(self):
@@ -386,6 +392,7 @@ class Optimization:
         '''
         self.equality_constraint_lagrange_multipliers : list[Optional[csdl.Variable]] = []
         self.inequality_constraint_lagrange_multipliers : list[Optional[csdl.Variable]] = []
+        self.feasibility_targets : list[csdl.Variable] = []
 
         lagrangian = self.objective
         for constraint_object in self.equality_constraints:
@@ -406,7 +413,13 @@ class Optimization:
             linear_activation_factor = constraint_object.linear_activation_factor
             quadratic_penalty_factor = constraint_object.quadratic_penalty_factor
             quadratic_activation_factor = constraint_object.quadratic_activation_factor
-            if linear_penalty_factor is not None:
+            log_barrier_factor = constraint_object.log_barrier_factor
+            if log_barrier_factor is not None:
+                barrier_term = -csdl.sum(log_barrier_factor * csdl.log(-constraint))
+                lagrangian = lagrangian + barrier_term
+                self.feasibility_targets.append(barrier_term)
+                self.inequality_constraint_lagrange_multipliers.append(None)
+            elif linear_penalty_factor is not None:
                 # mellowmax smoothing for the linear penalty term
                 lagrangian += csdl.vdot(linear_penalty_factor, mellowmax_with_zero(constraint, linear_activation_factor))
                 self.inequality_constraint_lagrange_multipliers.append(None)
@@ -541,6 +554,202 @@ class Optimization:
 
 
 
+class _BacktrackingLineSearchMixin:
+    """Adds backtracking line search on NaN/Inf (and optional residual descent) to CSDL Newton solvers."""
+
+    def _init_line_search(
+        self,
+        line_search: bool = False,
+        line_search_max_iter: int = 30,
+        line_search_rho: float = 0.5,
+        line_search_c1: Optional[float] = None,
+    ) -> None:
+        self.line_search: bool = bool(line_search)
+        self.line_search_max_iter: int = int(line_search_max_iter)
+        self.line_search_rho: float = float(line_search_rho)
+        self.line_search_c1: Optional[float] = line_search_c1
+        self._feasibility_targets: list[csdl.Variable] = []
+
+    def add_feasibility_target(self, target: csdl.Variable) -> None:
+        """Register a CSDL variable whose finiteness signals domain feasibility (e.g., log-barrier)."""
+        if target not in self._feasibility_targets:
+            self._feasibility_targets.append(target)
+        self.add_intersection_target(target)
+
+    def _inline_update_states(self):
+        if not self.line_search:
+            return super()._inline_update_states()
+
+        residual_vector = np.zeros((self.total_state_size,))
+        for current_state, current_residual in self.state_to_residual_map.items():
+            il = self.state_metadata[current_state]['index_lower']
+            iu = self.state_metadata[current_state]['index_upper']
+            residual_vector[il:iu] = np.asarray(current_residual.value).flatten()
+
+        solved_system = np.linalg.solve(self.full_residual_jacobian.value, residual_vector)
+        orig_values = {s: np.array(s.value, copy=True) for s in self.state_to_residual_map}
+        r_norm_0 = float(np.linalg.norm(residual_vector))
+
+        alpha = 1.0
+        accepted = False
+        with np.errstate(invalid='ignore', divide='ignore'):
+            for _ in range(self.line_search_max_iter):
+                for current_state in self.state_to_residual_map:
+                    il = self.state_metadata[current_state]['index_lower']
+                    iu = self.state_metadata[current_state]['index_upper']
+                    current_state.value = orig_values[current_state] - alpha * solved_system[il:iu].reshape(current_state.shape)
+
+                self.update_residual()
+
+                res_ok = all(np.all(np.isfinite(r.value)) for r in self.state_to_residual_map.values())
+                feas_ok = all(np.all(np.isfinite(t.value)) for t in self._feasibility_targets)
+                if res_ok and feas_ok:
+                    if self.line_search_c1 is None or r_norm_0 == 0.0:
+                        accepted = True
+                        break
+                    trial_vec = np.concatenate([np.asarray(r.value).reshape(-1) for r in self.state_to_residual_map.values()])
+                    if float(np.linalg.norm(trial_vec)) <= (1.0 - self.line_search_c1 * alpha) * r_norm_0:
+                        accepted = True
+                        break
+                alpha *= self.line_search_rho
+
+        if not accepted:
+            for current_state, orig_val in orig_values.items():
+                current_state.value = orig_val
+
+    def _jax_update_states(
+        self,
+        jax_residual_function,
+        jax_intermediate_function,
+        val,
+        input_var_dict,
+    ):
+        if not self.line_search:
+            return super()._jax_update_states(
+                jax_residual_function,
+                jax_intermediate_function,
+                val,
+                input_var_dict,
+            )
+
+        import jax.lax as lax
+        import jax.numpy as jnp
+        from csdl_alpha.backends.jax.graph_to_jax import create_jax_function
+
+        states = val[0]
+        residuals = val[1]
+        residual_vector = jnp.zeros((self.total_state_size,))
+        graph_input_dict = {
+            key: value for key, value in input_var_dict.items()
+            if key in self.residual_graph.node_table
+        }
+        state_vars = list(self.state_to_residual_map.keys())
+        residual_vars = list(self.state_to_residual_map.values())
+        slices = []
+        for i, current_state_var in enumerate(state_vars):
+            il = self.state_metadata[current_state_var]['index_lower']
+            iu = self.state_metadata[current_state_var]['index_upper']
+            slices.append((il, iu))
+            residual_vector = residual_vector.at[il:iu].set(residuals[i].flatten())
+
+        residual_jacobian_var = self.full_residual_jacobian
+        if residual_jacobian_var in graph_input_dict:
+            residual_jacobian = graph_input_dict[residual_jacobian_var]
+        else:
+            residual_jacobian = jax_intermediate_function(states)[residual_jacobian_var]
+
+        solved_system = jnp.linalg.solve(residual_jacobian, residual_vector)
+        r_norm_0 = jnp.linalg.norm(residual_vector)
+
+        feas_vars = [t for t in self._feasibility_targets if t in self.residual_graph.node_table]
+        trial_outputs = residual_vars + feas_vars
+        trial_inputs = list(graph_input_dict.keys()) + state_vars
+        trial_graph_fn = create_jax_function(self.residual_graph, trial_outputs, trial_inputs)
+        prefix_args = list(graph_input_dict.values())
+        n_res = len(residual_vars)
+
+        def _all_finite(arrays):
+            ok = jnp.array(True)
+            for arr in arrays:
+                ok = ok & jnp.all(jnp.isfinite(arr))
+            return ok
+
+        c1 = self.line_search_c1
+
+        def ls_cond(ls_val):
+            _, ls_iter, accepted, _ = ls_val
+            return (~accepted) & (ls_iter < self.line_search_max_iter)
+
+        def ls_body(ls_val):
+            alpha, ls_iter, _, _ = ls_val
+            trial_states = [
+                s - alpha * solved_system[il:iu].reshape(s.shape)
+                for s, (il, iu) in zip(states, slices)
+            ]
+            trial_outs = trial_graph_fn(*(prefix_args + trial_states))
+            trial_res = trial_outs[:n_res]
+            trial_feas = trial_outs[n_res:]
+            is_finite = _all_finite(trial_res) & _all_finite(trial_feas)
+
+            if c1 is None:
+                ok = is_finite
+            else:
+                trial_vec = jnp.concatenate([r.reshape((-1,)) for r in trial_res])
+                trial_norm = jnp.linalg.norm(trial_vec)
+                ok = is_finite & ((r_norm_0 == 0.0) | (trial_norm <= (1.0 - c1 * alpha) * r_norm_0))
+
+            next_alpha = jnp.where(ok, alpha, alpha * self.line_search_rho)
+            best_states = [jnp.where(ok, ts, s) for ts, s in zip(trial_states, states)]
+            return (next_alpha, ls_iter + 1, ok, best_states)
+
+        init_ls = (jnp.array(1.0), jnp.array(0), jnp.array(False), states)
+        _, _, _, output_states = lax.while_loop(ls_cond, ls_body, init_ls)
+        return output_states
+
+
+class LineSearchNewton(_BacktrackingLineSearchMixin, csdl.nonlinear_solvers.Newton):
+    """CSDL Newton solver extended with NaN/Inf-backtracking line search."""
+
+    def __init__(
+        self,
+        *args,
+        line_search: bool = False,
+        line_search_max_iter: int = 30,
+        line_search_rho: float = 0.5,
+        line_search_c1: Optional[float] = None,
+        **kwargs,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._init_line_search(
+            line_search=line_search,
+            line_search_max_iter=line_search_max_iter,
+            line_search_rho=line_search_rho,
+            line_search_c1=line_search_c1,
+        )
+
+
+if hasattr(csdl.nonlinear_solvers, "BlockNewton"):
+    class LineSearchBlockNewton(_BacktrackingLineSearchMixin, csdl.nonlinear_solvers.BlockNewton):
+        """CSDL BlockNewton solver extended with NaN/Inf-backtracking line search."""
+
+        def __init__(
+            self,
+            *args,
+            line_search: bool = False,
+            line_search_max_iter: int = 30,
+            line_search_rho: float = 0.5,
+            line_search_c1: Optional[float] = None,
+            **kwargs,
+        ) -> None:
+            super().__init__(*args, **kwargs)
+            self._init_line_search(
+                line_search=line_search,
+                line_search_max_iter=line_search_max_iter,
+                line_search_rho=line_search_rho,
+                line_search_c1=line_search_c1,
+            )
+
+
 class NewtonOptimizer:
     '''
     A Newton Optimizer class with BlockNewton sparsity and KKT symmetry support.
@@ -555,28 +764,46 @@ class NewtonOptimizer:
         self,
         solver=None,
         quadratic_objective_linear_constraints: bool = False,
+        line_search: Optional[bool] = None,
+        line_search_max_iter: int = 30,
+        line_search_rho: float = 0.5,
+        line_search_c1: Optional[float] = None,
     ) -> None:
         import os
         use_kkt_symmetry = os.environ.get("LSDO_GEO_USE_KKT_SYMMETRY", "1").strip().lower() in ("1", "true", "yes")
         use_block_newton = os.environ.get("LSDO_GEO_USE_BLOCK_NEWTON", "1").strip().lower() in ("1", "true", "yes")
+        if line_search is None and "LSDO_GEO_USE_LINE_SEARCH" in os.environ:
+            line_search = os.environ["LSDO_GEO_USE_LINE_SEARCH"].strip().lower() in ("1", "true", "yes")
 
         self.use_kkt_symmetry = use_kkt_symmetry
         self.quadratic_objective_linear_constraints = quadratic_objective_linear_constraints
+        self._line_search_requested = line_search
 
         if solver is None:
+            ls_flag = bool(line_search) if line_search is not None else False
             if use_block_newton and hasattr(csdl.nonlinear_solvers, "BlockNewton"):
-                self.solver = csdl.nonlinear_solvers.BlockNewton(
+                self.solver = LineSearchBlockNewton(
                     residual_jac_kwargs={"loop": False, "concatenate_ofs": False},
                     symmetric_primal=True,
+                    line_search=ls_flag,
+                    line_search_max_iter=line_search_max_iter,
+                    line_search_rho=line_search_rho,
+                    line_search_c1=line_search_c1,
                 )
             else:
-                self.solver = csdl.nonlinear_solvers.Newton(
+                self.solver = LineSearchNewton(
                     residual_jac_kwargs={"loop": False, "concatenate_ofs": False},
+                    line_search=ls_flag,
+                    line_search_max_iter=line_search_max_iter,
+                    line_search_rho=line_search_rho,
+                    line_search_c1=line_search_c1,
                 )
         else:
             self.solver = solver
             if hasattr(self.solver, "symmetric_primal"):
                 self.solver.symmetric_primal = True
+            if line_search is not None and hasattr(self.solver, "line_search"):
+                self.solver.line_search = bool(line_search)
         self.has_been_setup = False
 
     def add_optimization(self, optimization:Optimization):
@@ -587,6 +814,18 @@ class NewtonOptimizer:
 
     def setup(self):
         self.optimization.setup()
+
+        has_log_barrier = any(
+            c.log_barrier_factor is not None for c in self.optimization.inequality_constraints
+        )
+        if self._line_search_requested is None and has_log_barrier and hasattr(self.solver, "line_search"):
+            self.solver.line_search = True
+
+        for target in getattr(self.optimization, "feasibility_targets", []):
+            if hasattr(self.solver, "add_feasibility_target"):
+                self.solver.add_feasibility_target(target)
+            else:
+                self.solver.add_intersection_target(target)
 
         # 1. Register primal design variables
         for dv_obj in self.optimization.design_variables:

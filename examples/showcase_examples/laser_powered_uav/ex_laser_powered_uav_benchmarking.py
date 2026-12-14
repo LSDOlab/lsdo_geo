@@ -69,6 +69,9 @@ def enable_iteration_tracking():
 
 enable_iteration_tracking()
 
+USE_GRAPH_TRANSFORMATION = os.environ.get("BENCH_USE_GRAPH_TRANSFORMATION", "True").lower() in ("true", "1", "yes")
+os.environ["UAV_USE_GRAPH_TRANSFORMATION"] = str(USE_GRAPH_TRANSFORMATION)
+
 # Add script directory to sys.path to import base geometry parameterization
 script_dir = os.path.dirname(os.path.abspath(__file__))
 if script_dir not in sys.path:
@@ -245,8 +248,10 @@ print(f"Max Residual Across All:    {np.max(max_residuals):.2e}")
 print("=" * 65 + "\n")
 
 # Cache timing and benchmark results
-cache_file = os.path.join(output_dir, "laser_powered_uav_lhs_timing_results.pkl")
+gt_suffix = "_with_graph_transform" if USE_GRAPH_TRANSFORMATION else ""
+cache_file = os.path.join(output_dir, f"laser_powered_uav{gt_suffix}_lhs_timing_results.pkl")
 timing_data = {
+    'use_graph_transformation': USE_GRAPH_TRANSFORMATION,
     'variable_names': variable_names,
     'baseline_values': baseline_values,
     'design_variable_bounds': design_variable_bounds,
@@ -275,8 +280,8 @@ with open(cache_file, 'wb') as f:
 print(f"Results successfully cached to '{cache_file}'")
 
 # Generate and save benchmark box and whisker plot (Solve Time & Iterations)
-plot_file = os.path.join(output_dir, "time_vs_input_norm_laser_uav.png")
-boxplot_file = os.path.join(output_dir, "solve_time_boxplot_laser_uav.png")
+plot_file = os.path.join(output_dir, f"time_vs_input_norm_laser_uav{gt_suffix}.png")
+boxplot_file = os.path.join(output_dir, f"solve_time_boxplot_laser_uav{gt_suffix}.png")
 fig, axes = plt.subplots(1, 2, figsize=(11, 5.5), dpi=300)
 
 # Left: Solve Time Boxplot
@@ -342,7 +347,8 @@ ax2.text(0.05, 0.95, iter_box, transform=ax2.transAxes, verticalalignment='top',
         fontsize=10, family='monospace',
         bbox=dict(boxstyle='round,pad=0.5', facecolor='white', alpha=0.9, edgecolor='#b0b0b0'))
 
-plt.suptitle('Laser-Powered UAV Parameterization Solve Performance', fontsize=13, fontweight='bold')
+gt_tag = " [Graph Transformation]" if USE_GRAPH_TRANSFORMATION else ""
+plt.suptitle(f'Laser-Powered UAV Parameterization Solve Performance{gt_tag}', fontsize=13, fontweight='bold')
 plt.tight_layout()
 plt.savefig(plot_file, dpi=300, bbox_inches='tight')
 plt.savefig(boxplot_file, dpi=300, bbox_inches='tight')

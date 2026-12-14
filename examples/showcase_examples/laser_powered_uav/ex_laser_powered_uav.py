@@ -18,6 +18,8 @@ from lsdo_geo import (
 )
 from lsdo_geo.core.parameterization.ffd_block import FFDBlock
 
+USE_GRAPH_TRANSFORMATION = os.environ.get("UAV_USE_GRAPH_TRANSFORMATION", "False").lower() in ("true", "1", "yes")
+
 recorder = csdl.Recorder(inline=True)
 recorder.start()
 
@@ -496,9 +498,31 @@ geometric_variables.add_variable(tail_taper_comp, tail_taper_dv)
 geometric_variables.add_variable(tail_moment_arm_comp, tail_moment_arm_dv)
 geometric_variables.add_variable(rprop_radius_comp, propeller_radius_dv)
 
-print("Solving geometry parameterization...")
+if USE_GRAPH_TRANSFORMATION:
+    transformed_variables = GeometricVariables()
+    inversion_transform = csdl.transforms.EqualityInversion()
+    for i, (comp, des, pen) in enumerate(zip(
+        geometric_variables.computed_value,
+        geometric_variables.desired_value,
+        geometric_variables.penalty_value,
+    )):
+        inv_lhs, inv_rhs, inv_ops = inversion_transform.apply(
+            lhs=comp,
+            rhs=des,
+            debug=False,
+            aux_info=True,
+        )
+        transformed_variables.add_variable(inv_lhs, inv_rhs, pen)
+        if inv_ops:
+            var_label = getattr(des, "name", None) or getattr(comp, "name", None) or f"var_{i}"
+            print(f"  [GraphTransform] {var_label}: inverted {[op.name for op in inv_ops]}")
+    solver_variables = transformed_variables
+else:
+    solver_variables = geometric_variables
+
+print(f"Solving geometry parameterization (graph_transformation={USE_GRAPH_TRANSFORMATION})...")
 start_time = time.time()
-parameterization_solver.evaluate(geometric_variables)
+parameterization_solver.evaluate(solver_variables)
 end_time = time.time()
 print(f"Solver completed in {end_time - start_time:.2f} seconds.\n")
 

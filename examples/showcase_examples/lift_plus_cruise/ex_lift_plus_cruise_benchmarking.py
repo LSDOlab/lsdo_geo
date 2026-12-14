@@ -78,12 +78,21 @@ enable_iteration_tracking()
 # Configuration Flags
 CREATE_VIDEO = False
 ENABLE_INEQUALITIES = os.environ.get("BENCH_ENABLE_INEQUALITIES", "False").lower() in ("true", "1", "yes")
+USE_GRAPH_TRANSFORMATION = os.environ.get("BENCH_USE_GRAPH_TRANSFORMATION", "True").lower() in ("true", "1", "yes")
+INEQ_METHOD = os.environ.get("BENCH_INEQ_METHOD", "mellowmax").strip().lower()
+LOG_BARRIER_MU = float(os.environ.get("BENCH_LOG_BARRIER_MU", "1e-1"))
+ACTIVE_TOL = float(os.environ.get("BENCH_ACTIVE_TOL", "1e-2"))
 N_LHS_SAMPLES = int(os.environ.get("BENCH_N_SAMPLES", "100"))
 SEED = 42
 SOLVER_BACKEND = os.environ.get("BENCH_SOLVER_BACKEND", "jax").lower()
 
-# Pass inequality toggle to standard script
+# Pass toggles to standard script
 os.environ["LPC_ENABLE_INEQUALITIES"] = str(ENABLE_INEQUALITIES)
+os.environ["LPC_USE_GRAPH_TRANSFORMATION"] = str(USE_GRAPH_TRANSFORMATION)
+os.environ["LPC_INEQ_METHOD"] = INEQ_METHOD
+os.environ["LPC_LOG_BARRIER_MU"] = str(LOG_BARRIER_MU)
+if "BENCH_LINE_SEARCH" in os.environ:
+    os.environ["LPC_LINE_SEARCH"] = os.environ["BENCH_LINE_SEARCH"]
 
 # Add directory to sys.path and import geometry/parameterization from standard example
 script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -101,6 +110,10 @@ from ex_lift_plus_cruise import (
     parameterization_solver,
     ineq_clearance_vars,
     generate_perturbation_video,
+    USE_LOG_BARRIER,
+    LINE_SEARCH as LPC_LINE_SEARCH,
+    INEQ_METHOD as LPC_INEQ_METHOD,
+    LOG_BARRIER_MU as LPC_LOG_BARRIER_MU,
 )
 
 if CREATE_VIDEO:
@@ -165,11 +178,17 @@ else:
     sample_input_difference_norms = []
     unconverged_samples = []
     max_residuals = []
+    sample_clearance_margins = []
+    sample_min_clearance_margins = []
+    clearance_names = [cname for cname, _, _ in ineq_clearance_vars]
 
-    if ENABLE_INEQUALITIES:
-        pkl_filename = "examples/showcase_examples/lift_plus_cruise/lift_plus_cruise_with_inequalities_lhs_timing_results.pkl"
-    else:
-        pkl_filename = "examples/showcase_examples/lift_plus_cruise/lift_plus_cruise_lhs_timing_results.pkl"
+    ineq_suffix = "_with_inequalities" if ENABLE_INEQUALITIES else ""
+    method_suffix = "_log_barrier" if (ENABLE_INEQUALITIES and USE_LOG_BARRIER) else ""
+    ls_suffix = "_no_line_search" if (LPC_LINE_SEARCH is False) else ""
+    gt_suffix = "_with_graph_transform" if USE_GRAPH_TRANSFORMATION else ""
+    pkl_filename = f"examples/showcase_examples/lift_plus_cruise/lift_plus_cruise{ineq_suffix}{method_suffix}{ls_suffix}{gt_suffix}_lhs_timing_results.pkl"
+
+    max_iter_limit = int(parameterization_solver.optimizer.solver.metadata.get("max_iter", 100))
 
     print(f"\n=== Starting Benchmark Timing Across {N_LHS_SAMPLES} LHS Samples ===")
     total_benchmark_start = time.perf_counter()
@@ -227,15 +246,30 @@ else:
                 strict_eq_err = err_s
 
         # Check inequality clearance margins (dist - min_dist >= 0)
+        sample_margins = {}
         min_clearance_margin = 0.0
         if ENABLE_INEQUALITIES and ineq_clearance_vars:
             margins = []
             for cname, cvar, cmin in ineq_clearance_vars:
-                cval = float(np.asarray(cvar.value).flatten()[0])
-                margins.append(cval - cmin)
+                if SOLVER_BACKEND == "inline":
+                    cval = float(np.asarray(cvar.value).flatten()[0])
+                else:
+                    cval = float(np.asarray(sim[cvar]).flatten()[0])
+                if np.isnan(cval) or np.isinf(cval):
+                    has_nan = True
+                margin = cval - cmin
+                margins.append(margin)
+                sample_margins[cname] = margin
             min_clearance_margin = float(np.min(margins))
+        sample_clearance_margins.append(sample_margins)
+        sample_min_clearance_margins.append(min_clearance_margin)
 
-        converged = (not has_nan) and (strict_eq_err < 1e-3) and (min_clearance_margin >= -1e-3)
+        converged = (
+            (not has_nan)
+            and (it_count < max_iter_limit)
+            and (strict_eq_err < 1e-3)
+            and (min_clearance_margin >= -1e-3)
+        )
 
         if not converged:
             unconverged_samples.append({
@@ -279,6 +313,12 @@ else:
                 "mean_iterations": float(np.mean(cur_iters)),
                 "median_iterations": int(np.median(cur_iters)),
                 "enable_inequalities": ENABLE_INEQUALITIES,
+                "ineq_method": LPC_INEQ_METHOD if ENABLE_INEQUALITIES else None,
+                "log_barrier_mu": LPC_LOG_BARRIER_MU if (ENABLE_INEQUALITIES and USE_LOG_BARRIER) else None,
+                "use_graph_transformation": USE_GRAPH_TRANSFORMATION,
+                "clearance_names": clearance_names,
+                "sample_clearance_margins": sample_clearance_margins,
+                "sample_min_clearance_margins": sample_min_clearance_margins,
             }
             with open(pkl_filename, "wb") as f:
                 pickle.dump(ckpt_dict, f)
@@ -286,6 +326,33 @@ else:
     total_benchmark_time = time.perf_counter() - total_benchmark_start
     timings_ms = np.array(sample_timings) * 1000.0
     iterations_arr = np.array(sample_iterations)
+
+    active_constraint_stats = {}
+    if ENABLE_INEQUALITIES and clearance_names:
+        margins_matrix = np.array(
+            [[m[cname] for cname in clearance_names] for m in sample_clearance_margins],
+            dtype=float,
+        )
+        tols_to_report = sorted({1e-1, 1e-2, 1e-3, 1e-4, ACTIVE_TOL}, reverse=True)
+        for tol in tols_to_report:
+            active_abs_mask = np.abs(margins_matrix) <= tol
+            active_le_mask = margins_matrix <= tol
+            any_abs_count = int(np.sum(np.any(active_abs_mask, axis=1)))
+            any_le_count = int(np.sum(np.any(active_le_mask, axis=1)))
+            active_constraint_stats[tol] = {
+                "any_active_abs_count": any_abs_count,
+                "any_active_abs_pct": 100.0 * any_abs_count / N_LHS_SAMPLES,
+                "any_active_le_count": any_le_count,
+                "any_active_le_pct": 100.0 * any_le_count / N_LHS_SAMPLES,
+                "per_constraint_abs_pct": {
+                    cname: 100.0 * float(np.sum(active_abs_mask[:, k])) / N_LHS_SAMPLES
+                    for k, cname in enumerate(clearance_names)
+                },
+                "per_constraint_le_pct": {
+                    cname: 100.0 * float(np.sum(active_le_mask[:, k])) / N_LHS_SAMPLES
+                    for k, cname in enumerate(clearance_names)
+                },
+            }
 
     print("\n" + "=" * 65)
     print("=== LIFT+CRUISE GEOMETRY PARAMETERIZATION BENCHMARK SUMMARY ===")
@@ -295,7 +362,11 @@ else:
     if unconverged_samples:
         print(f"WARNING: {len(unconverged_samples)} samples did not converge!")
         for unc in unconverged_samples:
-            print(f"  Sample {unc['index']}: has_nan={unc['has_nan']}, max_residual={unc['max_residual']:.2e}")
+            print(
+                f"  Sample {unc['index'] + 1}: iters={unc['iterations']}, has_nan={unc['has_nan']}, "
+                f"max_residual={unc['max_residual']:.2e}, strict_eq_err={unc['strict_eq_err']:.2e}, "
+                f"min_clr={unc['min_clearance_margin']:+.4f}"
+            )
     else:
         print("All solves converged successfully!")
     print("-" * 65)
@@ -310,6 +381,22 @@ else:
     print(f"Mean Newton Iterations:     {np.mean(iterations_arr):.2f}")
     print(f"Median Newton Iterations:   {int(np.median(iterations_arr))}")
     print(f"Min / Max Iterations:       {np.min(iterations_arr)} / {np.max(iterations_arr)}")
+    if ENABLE_INEQUALITIES and active_constraint_stats:
+        print("-" * 65)
+        print(f"Inequality Method:          {LPC_INEQ_METHOD}" + (f" (mu={LPC_LOG_BARRIER_MU:g})" if USE_LOG_BARRIER else ""))
+        print(f"Min Margin Across Samples:  {np.min(sample_min_clearance_margins):+.6f} m")
+        print(f"Active Constraint Frequency (|margin| <= tol / margin <= tol):")
+        for tol, st in active_constraint_stats.items():
+            marker = " *" if np.isclose(tol, ACTIVE_TOL) else ""
+            print(
+                f"  tol = {tol:7.1e}{marker}: "
+                f"{st['any_active_abs_count']:3d}/{N_LHS_SAMPLES} ({st['any_active_abs_pct']:5.1f}%) [|margin|<=tol] | "
+                f"{st['any_active_le_count']:3d}/{N_LHS_SAMPLES} ({st['any_active_le_pct']:5.1f}%) [margin<=tol]"
+            )
+        if ACTIVE_TOL in active_constraint_stats:
+            print(f"  Per-constraint active at tol={ACTIVE_TOL:g} (|margin| <= tol):")
+            for cname, pct in active_constraint_stats[ACTIVE_TOL]["per_constraint_abs_pct"].items():
+                print(f"    {cname:16s}: {pct:5.1f}%")
     print("=" * 65)
 
     results_dict = {
@@ -331,12 +418,16 @@ else:
         "mean_iterations": float(np.mean(iterations_arr)),
         "median_iterations": int(np.median(iterations_arr)),
         "enable_inequalities": ENABLE_INEQUALITIES,
+        "ineq_method": LPC_INEQ_METHOD if ENABLE_INEQUALITIES else None,
+        "log_barrier_mu": LPC_LOG_BARRIER_MU if (ENABLE_INEQUALITIES and USE_LOG_BARRIER) else None,
+        "use_graph_transformation": USE_GRAPH_TRANSFORMATION,
+        "clearance_names": clearance_names,
+        "sample_clearance_margins": sample_clearance_margins,
+        "sample_min_clearance_margins": sample_min_clearance_margins,
+        "active_tolerance": ACTIVE_TOL if ENABLE_INEQUALITIES else None,
+        "active_constraint_stats": active_constraint_stats,
     }
 
-    if ENABLE_INEQUALITIES:
-        pkl_filename = "examples/showcase_examples/lift_plus_cruise/lift_plus_cruise_with_inequalities_lhs_timing_results.pkl"
-    else:
-        pkl_filename = "examples/showcase_examples/lift_plus_cruise/lift_plus_cruise_lhs_timing_results.pkl"
     with open(pkl_filename, "wb") as f:
         pickle.dump(results_dict, f)
     print(f"\nResults successfully cached to '{pkl_filename}'")
@@ -396,21 +487,27 @@ else:
     ax2.set_title("Iteration Count Distribution", fontsize=12, fontweight="bold")
     ax2.grid(True, linestyle="--", alpha=0.4, axis="y")
 
+    conv_pct = 100.0 * (1.0 - len(unconverged_samples) / N_LHS_SAMPLES)
     iter_box = (
         f"Mean (♦):    {np.mean(iterations_arr):.2f}\n"
         f"Median (—):  {int(np.median(iterations_arr))}\n"
         f"Min / Max:   {np.min(iterations_arr)} / {np.max(iterations_arr)}\n"
-        f"Convergence: 100%"
+        f"Convergence: {conv_pct:.1f}%"
     )
     ax2.text(0.05, 0.95, iter_box, transform=ax2.transAxes, verticalalignment="top",
             fontsize=10, family="monospace",
             bbox=dict(boxstyle="round,pad=0.5", facecolor="white", alpha=0.9, edgecolor="#b0b0b0"))
 
-    ineq_tag = " (With Inequalities)" if ENABLE_INEQUALITIES else " (Without Inequalities)"
-    plt.suptitle(f"Lift+Cruise Parameterization Solve Performance{ineq_tag}", fontsize=13, fontweight="bold")
+    ineq_tag = (
+        f" (With Inequalities, Log-Barrier mu={LPC_LOG_BARRIER_MU:g})"
+        if (ENABLE_INEQUALITIES and USE_LOG_BARRIER)
+        else (" (With Inequalities)" if ENABLE_INEQUALITIES else " (Without Inequalities)")
+    )
+    gt_tag = " [Graph Transformation]" if USE_GRAPH_TRANSFORMATION else ""
+    plt.suptitle(f"Lift+Cruise Parameterization Solve Performance{ineq_tag}{gt_tag}", fontsize=13, fontweight="bold")
     plt.tight_layout()
 
-    suffix = "_with_inequalities" if ENABLE_INEQUALITIES else ""
+    suffix = f"{ineq_suffix}{method_suffix}{ls_suffix}{gt_suffix}"
     plot_filename = f"examples/showcase_examples/lift_plus_cruise/time_vs_input_norm_lpc{suffix}.png"
     plt.savefig(plot_filename, dpi=300)
     boxplot_filename = f"examples/showcase_examples/lift_plus_cruise/solve_time_boxplot_lpc{suffix}.png"

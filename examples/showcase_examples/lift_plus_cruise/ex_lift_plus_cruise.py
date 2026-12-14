@@ -39,6 +39,21 @@ lfs.num_workers = 1
 
 # Configuration flag (can be overridden via environment variable)
 ENABLE_INEQUALITIES = os.environ.get("LPC_ENABLE_INEQUALITIES", "True").lower() in ("true", "1", "yes")
+USE_GRAPH_TRANSFORMATION = os.environ.get("LPC_USE_GRAPH_TRANSFORMATION", "False").lower() in ("true", "1", "yes")
+INEQ_METHOD = os.environ.get("LPC_INEQ_METHOD", "mellowmax").strip().lower()
+LOG_BARRIER_MU = float(os.environ.get("LPC_LOG_BARRIER_MU", "1e-1"))
+_ls_c1_env = os.environ.get("LPC_LINE_SEARCH_C1", "").strip()
+LINE_SEARCH_C1 = float(_ls_c1_env) if _ls_c1_env else None
+_ls_env = os.environ.get("LPC_LINE_SEARCH", "").strip().lower()
+if _ls_env in ("true", "1", "yes"):
+    LINE_SEARCH = True
+elif _ls_env in ("false", "0", "no"):
+    LINE_SEARCH = False
+else:
+    LINE_SEARCH = None
+if INEQ_METHOD not in ("mellowmax", "smoothed_multiplier", "log_barrier", "log-barrier", "barrier"):
+    raise ValueError(f"Unsupported LPC_INEQ_METHOD: {INEQ_METHOD!r}")
+USE_LOG_BARRIER = INEQ_METHOD in ("log_barrier", "log-barrier", "barrier")
 
 # ==============================================================================
 # 1. Geometry Import and Component Declarations
@@ -179,7 +194,7 @@ constant_space = lfs.BSplineSpace(num_parametric_dimensions=1, degree=0, coeffic
 linear_2_space = lfs.BSplineSpace(num_parametric_dimensions=1, degree=1, coefficients_shape=(2,))
 linear_3_space = lfs.BSplineSpace(num_parametric_dimensions=1, degree=1, coefficients_shape=(3,))
 
-parameterization_solver = ParameterizationSolver()
+parameterization_solver = ParameterizationSolver(line_search=LINE_SEARCH, line_search_c1=LINE_SEARCH_C1)
 geometric_variables = GeometricVariables()
 
 # --- Wing Parameterization ---
@@ -641,6 +656,16 @@ if ENABLE_INEQUALITIES:
     r_rear_left_dist = geometry.evaluate(rotor_edges[1][1])[1] - geometry.evaluate(rotor_edges[0][0])[1]
     r_rear_right_dist = geometry.evaluate(rotor_edges[3][1])[1] - geometry.evaluate(rotor_edges[2][0])[1]
 
+    ineq_kwargs = (
+        {"log_barrier_factor": LOG_BARRIER_MU}
+        if USE_LOG_BARRIER
+        else {
+            "linear_penalty_factor": None,
+            "linear_activation_factor": INEQ_ACTIVATION_FACTOR,
+            "quadratic_penalty_factor": None,
+        }
+    )
+
     for dist, name in [
         (r_front_left_dist, "ineq_fl_rotor_rotor"),
         (r_front_right_dist, "ineq_fr_rotor_rotor"),
@@ -649,12 +674,7 @@ if ENABLE_INEQUALITIES:
     ]:
         constraint = -(dist - inner_outer_min_dist)
         constraint.add_name(name)
-        parameterization_solver.add_inequality_constraint(
-            constraint=constraint,
-            linear_penalty_factor=None,
-            linear_activation_factor=INEQ_ACTIVATION_FACTOR,
-            quadratic_penalty_factor=None,
-        )
+        parameterization_solver.add_inequality_constraint(constraint=constraint, **ineq_kwargs)
 
     fri_fuse_dist = geometry.evaluate(rotor_edges[6][1])[1] - geometry.evaluate(fuselage_fri_collision_parametric)[1]
     fli_fuse_dist = geometry.evaluate(fuselage_fli_collision_parametric)[1] - geometry.evaluate(rotor_edges[5][0])[1]
@@ -662,12 +682,7 @@ if ENABLE_INEQUALITIES:
     for dist, name in [(fri_fuse_dist, "ineq_fri_fuselage"), (fli_fuse_dist, "ineq_fli_fuselage")]:
         constraint = -(dist - inner_fuse_min_dist)
         constraint.add_name(name)
-        parameterization_solver.add_inequality_constraint(
-            constraint=constraint,
-            linear_penalty_factor=None,
-            linear_activation_factor=INEQ_ACTIVATION_FACTOR,
-            quadratic_penalty_factor=None,
-        )
+        parameterization_solver.add_inequality_constraint(constraint=constraint, **ineq_kwargs)
 
     ineq_clearance_vars = [
         ("fl_rotor_rotor", r_front_left_dist, inner_outer_min_dist),
@@ -680,12 +695,44 @@ if ENABLE_INEQUALITIES:
 else:
     ineq_clearance_vars = []
 
+if USE_GRAPH_TRANSFORMATION:
+    transformed_variables = GeometricVariables()
+    inversion_transform = csdl.transforms.EqualityInversion()
+    inverted_variable_summary = []
+    for i, (comp, des, pen) in enumerate(zip(
+        geometric_variables.computed_value,
+        geometric_variables.desired_value,
+        geometric_variables.penalty_value,
+    )):
+        inv_lhs, inv_rhs, inv_ops = inversion_transform.apply(
+            lhs=comp,
+            rhs=des,
+            debug=False,
+            aux_info=True,
+        )
+        transformed_variables.add_variable(inv_lhs, inv_rhs, pen)
+        if inv_ops:
+            var_label = getattr(des, "name", None) or getattr(comp, "name", None) or f"constraint_{i}"
+            inverted_variable_summary.append((var_label, [op.name for op in inv_ops]))
+    solver_variables = transformed_variables
+else:
+    inverted_variable_summary = []
+    solver_variables = geometric_variables
+
 print("=== Parameterization Model Diagnostics ===")
 num_states = sum(s.state.size for s in parameterization_solver.states)
 num_constraints = sum(v.size for v in geometric_variables.computed_value)
 print(f"Number of parameterization states:      {num_states}")
 print(f"Number of equality constraints:         {num_constraints}")
 print(f"Inequality constraints enabled:         {ENABLE_INEQUALITIES}")
+if ENABLE_INEQUALITIES:
+    ineq_desc = f"log_barrier (mu={LOG_BARRIER_MU:g})" if USE_LOG_BARRIER else f"mellowmax (activation={INEQ_ACTIVATION_FACTOR:g})"
+    print(f"Inequality constraint method:         {ineq_desc}")
+print(f"Graph transformation enabled:           {USE_GRAPH_TRANSFORMATION}")
+if USE_GRAPH_TRANSFORMATION:
+    print(f"Graph-transformed entries:              {len(inverted_variable_summary)} / {len(geometric_variables.computed_value)}")
+    for var_label, op_names in inverted_variable_summary:
+        print(f"  - {var_label}: inverted {op_names}")
 print(f"Wing: Area = {wing_area_comp.value[0]:.2f} m², AR = {wing_ar_comp.value[0]:.2f}, Taper = {wing_taper_comp.value[0]:.4f}, Tip Twist = {wing_tip_twist_dv.value[0]:.1f}°")
 print(f"Tail: Area = {tail_area_comp.value[0]:.2f} m², AR = {tail_ar_comp.value[0]:.2f}, Taper = {tail_taper_comp.value[0]:.4f}")
 print(f"Fuselage: Cabin Length = {cabin_length_comp.value[0]:.2f} m, Tail Moment Arm = {tail_moment_arm_comp.value[0]:.2f} m")
@@ -695,7 +742,7 @@ print("=" * 45 + "\n")
 
 # Baseline solve evaluation
 t_eval_start = time.time()
-parameterization_solver.evaluate(geometric_variables)
+parameterization_solver.evaluate(solver_variables)
 t_eval_end = time.time()
 print(f"Initial parameterization solve completed in {t_eval_end - t_eval_start:.2f} seconds.")
 print(f"  wing_inner_span_stretch: {wing_inner_span_stretch.value[0]:.6f}")
@@ -754,7 +801,8 @@ computed_metrics = [
     cruise_rotor_radius_comp,
 ] + rotor_radii_comp
 
-jax_outputs = geometry_coefficients + computed_metrics
+clearance_outputs = [cvar for _, cvar, _ in ineq_clearance_vars]
+jax_outputs = geometry_coefficients + computed_metrics + clearance_outputs
 
 video_components = [
     (wing, "#3498db", "Wing"),

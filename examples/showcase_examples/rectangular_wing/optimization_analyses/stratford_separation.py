@@ -205,6 +205,7 @@ def compute_surface_stratford(
     rho_smooth_max: float = RHO_SMOOTH_MAX,
     gate_after_peak: bool = True,
     cos_sweep: csdl.Variable | None = None,
+    te_cusp_frac: float = 0.977,
 ) -> Tuple[csdl.Variable, csdl.Variable, csdl.Variable]:
     """Compute cumulative downstream Stratford parameter on one surface chain array.
 
@@ -314,7 +315,7 @@ def compute_surface_stratford(
         # eliminates inviscid VortexAD Kutta stagnation spikes on half-cosine TE panels
         # across 40C/50C/60C meshes without masking genuine aft/mid-chord separation.
         s_frac_all = s_mid_geom / csdl.expand(s_total, (num_mesh_stations, num_intervals), 'i->ij')
-        w_te_cusp = 1.0 / (1.0 + csdl.exp(350.0 * (s_frac_all - 0.977)))
+        w_te_cusp = 1.0 / (1.0 + csdl.exp(350.0 * (s_frac_all - te_cusp_frac)))
         S_intervals = S_intervals * w_te_cusp
 
     ds_stack = csdl.concatenate([csdl.reshape(s0_eff, (1, num_mesh_stations)), csdl.transpose(ds_all)], axis=0)
@@ -342,6 +343,7 @@ def evaluate_stratford_separation(
     cp_unclipped_node0: csdl.Variable | None = None,
     check_lower_surface: bool = True,
     cos_sweep_stations: csdl.Variable | None = None,
+    te_cusp_frac: float = 0.977,
 ) -> Dict[str, csdl.Variable]:
     """Evaluate CSDL-native Stratford separation criterion and direct regional constraints.
 
@@ -418,6 +420,7 @@ def evaluate_stratford_separation(
         rho_smooth_max=rho_smooth_max,
         gate_after_peak=True,
         cos_sweep=cos_sweep_stations,
+        te_cusp_frac=te_cusp_frac,
     )
     S_grid_upper.name = 'S_grid_upper'
 
@@ -432,6 +435,7 @@ def evaluate_stratford_separation(
             rho_smooth_max=rho_smooth_max,
             gate_after_peak=True,
             cos_sweep=cos_sweep_stations,
+            te_cusp_frac=te_cusp_frac,
         )
         S_grid_lower.name = 'S_grid_lower'
         S_grid = 0.5 * (

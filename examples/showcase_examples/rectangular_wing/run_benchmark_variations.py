@@ -136,8 +136,8 @@ VARIATION_DEFAULTS = {
         'num_chord_stations': 5,
     },
     'camber_thickness': {
-        'obj_scaler': 1.0e1,
-        'maxiter': 30,
+        'obj_scaler': 1.0e2,
+        'maxiter': 35,
         'solver_acc': 1.0e-5,
         'num_chord_stations': 5,
     },

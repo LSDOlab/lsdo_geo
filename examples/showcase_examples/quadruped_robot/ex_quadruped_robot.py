@@ -8,8 +8,12 @@ import lsdo_geo as lg
 from lsdo_geo import ParameterizationSolver, GeometricVariables
 import pyvista as pv
 
+USE_GRAPH_TRANSFORMATION = os.environ.get("QUADRUPED_USE_GRAPH_TRANSFORMATION", "False").lower() in ("true", "1", "yes")
+
 print("================================================================================")
 print("     LSDO_GEO: Quadruped Dimensionless Ratio Parameterization Showcase          ")
+USE_GRAPH_TRANSFORMATION = os.environ.get("QUADRUPED_USE_GRAPH_TRANSFORMATION", "False").lower() in ("true", "1", "yes")
+
 print("================================================================================")
 
 # ==============================================================================
@@ -527,21 +531,37 @@ solver.add_state(fr_lower_leg_trans)
 solver.add_state(rl_lower_leg_trans)
 solver.add_state(rr_lower_leg_trans)
 
+def _maybe_invert(lhs, rhs):
+    if not USE_GRAPH_TRANSFORMATION:
+        return lhs, rhs
+    inv = csdl.transforms.EqualityInversion()
+    inv_lhs, inv_rhs, _ = inv.apply(lhs=lhs, rhs=rhs, debug=False, aux_info=True)
+    return inv_lhs, inv_rhs
+
 # Hip connection alignment in X (longitudinal) and Z (vertical)
-solver.add_equality_constraint(csdl.concatenate([conn_fl_hip[0], conn_fl_hip[2]]), np.array([baseline_fl_hip_conn[0], baseline_fl_hip_conn[2]]))
-solver.add_equality_constraint(csdl.concatenate([conn_fr_hip[0], conn_fr_hip[2]]), np.array([baseline_fr_hip_conn[0], baseline_fr_hip_conn[2]]))
-solver.add_equality_constraint(csdl.concatenate([conn_rl_hip[0], conn_rl_hip[2]]), np.array([baseline_rl_hip_conn[0], baseline_rl_hip_conn[2]]))
-solver.add_equality_constraint(csdl.concatenate([conn_rr_hip[0], conn_rr_hip[2]]), np.array([baseline_rr_hip_conn[0], baseline_rr_hip_conn[2]]))
+for conn_hip, base_hip in [
+    (conn_fl_hip, baseline_fl_hip_conn),
+    (conn_fr_hip, baseline_fr_hip_conn),
+    (conn_rl_hip, baseline_rl_hip_conn),
+    (conn_rr_hip, baseline_rr_hip_conn),
+]:
+    lhs_h, rhs_h = _maybe_invert(csdl.concatenate([conn_hip[0], conn_hip[2]]), np.array([base_hip[0], base_hip[2]]))
+    solver.add_equality_constraint(lhs_h, rhs_h)
 
 # Equality constraints for knee assembly
-solver.add_equality_constraint(conn_fl_knee, baseline_fl_knee_conn)
-solver.add_equality_constraint(conn_fr_knee, baseline_fr_knee_conn)
-solver.add_equality_constraint(conn_rl_knee, baseline_rl_knee_conn)
-solver.add_equality_constraint(conn_rr_knee, baseline_rr_knee_conn)
+for conn_knee, base_knee in [
+    (conn_fl_knee, baseline_fl_knee_conn),
+    (conn_fr_knee, baseline_fr_knee_conn),
+    (conn_rl_knee, baseline_rl_knee_conn),
+    (conn_rr_knee, baseline_rr_knee_conn),
+]:
+    lhs_k, rhs_k = _maybe_invert(conn_knee, base_knee)
+    solver.add_equality_constraint(lhs_k, rhs_k)
 
 # Ground constraints
-solver.add_equality_constraint(foot_fl_z, 0.0)
-solver.add_equality_constraint(foot_rl_z, 0.0)
+for foot_z in (foot_fl_z, foot_rl_z):
+    lhs_f, rhs_f = _maybe_invert(foot_z, 0.0)
+    solver.add_equality_constraint(lhs_f, rhs_f)
 
 # Geometric design variables directly enforced implicitly by the solver
 geom_vars = GeometricVariables()
@@ -563,9 +583,26 @@ geom_vars.add_variable(fr_abduction_offset_ratio_comp, abduction_offset_ratio_dv
 geom_vars.add_variable(rl_abduction_offset_ratio_comp, abduction_offset_ratio_dv)
 geom_vars.add_variable(rr_abduction_offset_ratio_comp, abduction_offset_ratio_dv)
 
-print("Solving baseline geometry parameterization...")
+if USE_GRAPH_TRANSFORMATION:
+    transformed_geom_vars = GeometricVariables()
+    for i, (comp, des, pen) in enumerate(zip(
+        geom_vars.computed_value,
+        geom_vars.desired_value,
+        geom_vars.penalty_value,
+    )):
+        inv = csdl.transforms.EqualityInversion()
+        inv_lhs, inv_rhs, inv_ops = inv.apply(lhs=comp, rhs=des, debug=False, aux_info=True)
+        transformed_geom_vars.add_variable(inv_lhs, inv_rhs, pen)
+        if inv_ops:
+            var_label = getattr(des, "name", None) or f"var_{i}"
+            print(f"  [GraphTransform] {var_label} ({i}): inverted {[op.name for op in inv_ops]}")
+    solver_geom_vars = transformed_geom_vars
+else:
+    solver_geom_vars = geom_vars
+
+print(f"Solving baseline geometry parameterization (graph_transformation={USE_GRAPH_TRANSFORMATION})...")
 t_solv0 = time.time()
-solver.evaluate(geom_vars)
+solver.evaluate(solver_geom_vars)
 print(f"Parameterization solver converged in {time.time() - t_solv0:.2f}s.\n")
 
 # Diagnostics report
