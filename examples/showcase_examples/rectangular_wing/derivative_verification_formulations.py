@@ -286,6 +286,15 @@ def print_summary(results: dict[str, dict[str, Any]]) -> None:
     print("=" * 102 + "\n")
 
 
+FORMULATION_LABELS = {
+    "ar_area": "Implicit (RS)",
+    "mdf": "Implicit (RS)",
+    "chord_span": "Explicit",
+    "sand": "Implicit (FS)",
+    "direct_manipulation": "Direct Manipulation",
+}
+
+
 def generate_plot(variation: str, results: dict[str, dict[str, Any]]) -> str:
     plt.rcParams.update({
         "font.family": "sans-serif",
@@ -307,15 +316,16 @@ def generate_plot(variation: str, results: dict[str, dict[str, Any]]) -> str:
         result = results[formulation]
         h = np.asarray(result["step_sizes"], dtype=np.float64)
         error = np.asarray(result["relative_errors"], dtype=np.float64)
+        order = np.argsort(h)
+        if order.size > 2:
+            order = order[2:]
+        h = h[order]
+        error = error[order]
         mask = np.isfinite(error) & (error > 0.0)
         if not np.any(mask):
             continue
         style = FORMULATION_STYLE[formulation]
-        n_scalar = int(sum(result["dv_sizes"]))
-        if formulation == "ar_area" and "mdf" in results:
-            label = f"ar_area / mdf (shared branch; {n_scalar} input)"
-        else:
-            label = f"{formulation} ({n_scalar} inputs)"
+        label = FORMULATION_LABELS.get(formulation, formulation)
         ax.loglog(
             h[mask], error[mask],
             color=style["color"],
@@ -335,7 +345,7 @@ def generate_plot(variation: str, results: dict[str, dict[str, Any]]) -> str:
     ax.grid(True, which="minor", linestyle=":", alpha=0.2, color="#c8cfd5")
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
-    ax.legend(loc="best", frameon=True, facecolor="white", edgecolor="#d0d0d0", framealpha=0.95)
+    ax.legend(loc="upper center", frameon=True, facecolor="white", edgecolor="#d0d0d0", framealpha=0.95)
     fig.tight_layout()
 
     png_path = os.path.join(script_dir, f"derivative_verification_formulations_{variation}.png")

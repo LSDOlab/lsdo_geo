@@ -387,7 +387,7 @@ def generate_panels(grid_mode="2x3", cache_dir="figures/lpc_panels", force_rerun
         },
         {
             "id": "panel_c_high_ar_solver_inner_cost_100x",
-            "title": "(c) Increased AR (Inner Cost ×100)",
+            "title": "(c) Increased AR (Inner W x100)",
             "desc": "Same AR, area, and taper targets as (b), with a 100× cost on inner span stretch",
             "span_stretch_costs": (100.0, 1.0),
             "show_ghost": True,

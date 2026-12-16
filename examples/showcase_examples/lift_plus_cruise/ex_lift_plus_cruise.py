@@ -40,20 +40,20 @@ lfs.num_workers = 1
 # Configuration flag (can be overridden via environment variable)
 ENABLE_INEQUALITIES = os.environ.get("LPC_ENABLE_INEQUALITIES", "True").lower() in ("true", "1", "yes")
 USE_GRAPH_TRANSFORMATION = os.environ.get("LPC_USE_GRAPH_TRANSFORMATION", "False").lower() in ("true", "1", "yes")
-INEQ_METHOD = os.environ.get("LPC_INEQ_METHOD", "mellowmax").strip().lower()
-LOG_BARRIER_MU = float(os.environ.get("LPC_LOG_BARRIER_MU", "1e-1"))
+INEQ_METHOD = os.environ.get("LPC_INEQ_METHOD", "log_barrier").strip().lower()
+LOG_BARRIER_MU = float(os.environ.get("LPC_LOG_BARRIER_MU", "0.5"))
 _ls_c1_env = os.environ.get("LPC_LINE_SEARCH_C1", "").strip()
 LINE_SEARCH_C1 = float(_ls_c1_env) if _ls_c1_env else None
+if INEQ_METHOD not in ("mellowmax", "smoothed_multiplier", "log_barrier", "log-barrier", "barrier"):
+    raise ValueError(f"Unsupported LPC_INEQ_METHOD: {INEQ_METHOD!r}")
+USE_LOG_BARRIER = INEQ_METHOD in ("log_barrier", "log-barrier", "barrier")
 _ls_env = os.environ.get("LPC_LINE_SEARCH", "").strip().lower()
 if _ls_env in ("true", "1", "yes"):
     LINE_SEARCH = True
 elif _ls_env in ("false", "0", "no"):
     LINE_SEARCH = False
 else:
-    LINE_SEARCH = None
-if INEQ_METHOD not in ("mellowmax", "smoothed_multiplier", "log_barrier", "log-barrier", "barrier"):
-    raise ValueError(f"Unsupported LPC_INEQ_METHOD: {INEQ_METHOD!r}")
-USE_LOG_BARRIER = INEQ_METHOD in ("log_barrier", "log-barrier", "barrier")
+    LINE_SEARCH = True if (ENABLE_INEQUALITIES and USE_LOG_BARRIER) else None
 
 # ==============================================================================
 # 1. Geometry Import and Component Declarations

@@ -46,7 +46,7 @@ CASE_SPECS = [
     {
         "key": "uav",
         "name": "Laser-Powered UAV",
-        "legend_label": "Laser-Powered UAV (9 inputs)",
+        "legend_label": "Laser-Powered UAV",
         "color": "#1f4e79",
         "marker": "o",
         "linestyle": "-",
@@ -54,7 +54,7 @@ CASE_SPECS = [
     {
         "key": "quadruped",
         "name": "Quadruped Robot",
-        "legend_label": "Quadruped Robot (7 inputs)",
+        "legend_label": "Quadruped Robot",
         "color": "#d95f02",
         "marker": "s",
         "linestyle": "-",
@@ -62,7 +62,7 @@ CASE_SPECS = [
     {
         "key": "lpc_eq",
         "name": "Lift+Cruise (Equality)",
-        "legend_label": "Lift+Cruise (Equality, 20 inputs)",
+        "legend_label": "Lift+Cruise (Equality)",
         "color": "#2a9d8f",
         "marker": "^",
         "linestyle": "-",
@@ -70,7 +70,7 @@ CASE_SPECS = [
     {
         "key": "lpc_ineq",
         "name": "Lift+Cruise (Inequalities)",
-        "legend_label": "Lift+Cruise (Inequalities, 20 inputs)",
+        "legend_label": "Lift+Cruise (Inequalities)",
         "color": "#c0392b",
         "marker": "D",
         "linestyle": "--",
@@ -134,6 +134,9 @@ def _load_showcase_module(case_key: str):
 
     if case_key in ("lpc_eq", "lpc_ineq"):
         os.environ["LPC_ENABLE_INEQUALITIES"] = "True" if case_key == "lpc_ineq" else "False"
+        if case_key == "lpc_ineq":
+            os.environ["LPC_INEQ_METHOD"] = "log_barrier"
+            os.environ["LPC_LINE_SEARCH"] = "True"
         mod_dir = os.path.join(base_dir, "lift_plus_cruise")
         if mod_dir not in sys.path:
             sys.path.insert(0, mod_dir)

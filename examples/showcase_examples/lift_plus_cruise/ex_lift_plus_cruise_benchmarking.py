@@ -79,8 +79,8 @@ enable_iteration_tracking()
 CREATE_VIDEO = False
 ENABLE_INEQUALITIES = os.environ.get("BENCH_ENABLE_INEQUALITIES", "False").lower() in ("true", "1", "yes")
 USE_GRAPH_TRANSFORMATION = os.environ.get("BENCH_USE_GRAPH_TRANSFORMATION", "True").lower() in ("true", "1", "yes")
-INEQ_METHOD = os.environ.get("BENCH_INEQ_METHOD", "mellowmax").strip().lower()
-LOG_BARRIER_MU = float(os.environ.get("BENCH_LOG_BARRIER_MU", "1e-1"))
+INEQ_METHOD = os.environ.get("BENCH_INEQ_METHOD", "log_barrier").strip().lower()
+LOG_BARRIER_MU = float(os.environ.get("BENCH_LOG_BARRIER_MU", "0.5"))
 ACTIVE_TOL = float(os.environ.get("BENCH_ACTIVE_TOL", "1e-2"))
 N_LHS_SAMPLES = int(os.environ.get("BENCH_N_SAMPLES", "100"))
 SEED = 42
@@ -93,6 +93,8 @@ os.environ["LPC_INEQ_METHOD"] = INEQ_METHOD
 os.environ["LPC_LOG_BARRIER_MU"] = str(LOG_BARRIER_MU)
 if "BENCH_LINE_SEARCH" in os.environ:
     os.environ["LPC_LINE_SEARCH"] = os.environ["BENCH_LINE_SEARCH"]
+elif ENABLE_INEQUALITIES and INEQ_METHOD in ("log_barrier", "log-barrier", "barrier"):
+    os.environ["LPC_LINE_SEARCH"] = "True"
 
 # Add directory to sys.path and import geometry/parameterization from standard example
 script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -186,7 +188,8 @@ else:
     method_suffix = "_log_barrier" if (ENABLE_INEQUALITIES and USE_LOG_BARRIER) else ""
     ls_suffix = "_no_line_search" if (LPC_LINE_SEARCH is False) else ""
     gt_suffix = "_with_graph_transform" if USE_GRAPH_TRANSFORMATION else ""
-    pkl_filename = f"examples/showcase_examples/lift_plus_cruise/lift_plus_cruise{ineq_suffix}{method_suffix}{ls_suffix}{gt_suffix}_lhs_timing_results.pkl"
+    tag_suffix = os.environ.get("BENCH_TAG", "").strip()
+    pkl_filename = f"examples/showcase_examples/lift_plus_cruise/lift_plus_cruise{ineq_suffix}{method_suffix}{ls_suffix}{gt_suffix}{tag_suffix}_lhs_timing_results.pkl"
 
     max_iter_limit = int(parameterization_solver.optimizer.solver.metadata.get("max_iter", 100))
 
@@ -507,7 +510,7 @@ else:
     plt.suptitle(f"Lift+Cruise Parameterization Solve Performance{ineq_tag}{gt_tag}", fontsize=13, fontweight="bold")
     plt.tight_layout()
 
-    suffix = f"{ineq_suffix}{method_suffix}{ls_suffix}{gt_suffix}"
+    suffix = f"{ineq_suffix}{method_suffix}{ls_suffix}{gt_suffix}{tag_suffix}"
     plot_filename = f"examples/showcase_examples/lift_plus_cruise/time_vs_input_norm_lpc{suffix}.png"
     plt.savefig(plot_filename, dpi=300)
     boxplot_filename = f"examples/showcase_examples/lift_plus_cruise/solve_time_boxplot_lpc{suffix}.png"

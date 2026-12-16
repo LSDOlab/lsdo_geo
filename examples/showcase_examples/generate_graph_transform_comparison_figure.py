@@ -81,8 +81,8 @@ def load_comparison_cases():
         {
             "key": "lpc_ineq",
             "label": "Lift+Cruise (Ineq)\n(19 vars,\n34 eq + 6 ineq)",
-            "no_gt_path": os.path.join(base_dir, "lift_plus_cruise", "lift_plus_cruise_with_inequalities_lhs_timing_results.pkl"),
-            "gt_path": os.path.join(base_dir, "lift_plus_cruise", "lift_plus_cruise_with_inequalities_with_graph_transform_lhs_timing_results.pkl"),
+            "no_gt_path": os.path.join(base_dir, "lift_plus_cruise", "lift_plus_cruise_with_inequalities_log_barrier_lhs_timing_results.pkl"),
+            "gt_path": os.path.join(base_dir, "lift_plus_cruise", "lift_plus_cruise_with_inequalities_log_barrier_with_graph_transform_lhs_timing_results.pkl"),
         },
     ]
 
@@ -207,26 +207,36 @@ def draw_individual_iteration_histogram(ax, case):
             ax.text(
                 bar.get_x() + bar.get_width() / 2.0, cnt + 1.5,
                 str(cnt), ha="center", va="bottom",
-                fontsize=7.8, fontweight="bold", color="#495057",
+                fontsize=9.0, fontweight="bold", color="#495057",
             )
     for bar, cnt in zip(bars_gt, cnt_gt):
         if cnt > 0:
             ax.text(
                 bar.get_x() + bar.get_width() / 2.0, cnt + 1.5,
                 str(cnt), ha="center", va="bottom",
-                fontsize=7.8, fontweight="bold", color="#0b3d91",
+                fontsize=9.0, fontweight="bold", color="#0b3d91",
             )
 
     ax.set_xticks(ks)
-    ax.set_xticklabels([str(k) for k in ks], fontsize=9.5)
-    ax.set_xlabel("Newton iterations to convergence", fontsize=10.5)
-    ax.set_ylabel("Number of sample evaluations", fontsize=10.5)
+    ax.set_xticklabels([str(k) for k in ks], fontsize=11.0)
+    ax.tick_params(axis="y", labelsize=11.0)
+    ax.set_xlabel("Newton iterations to convergence", fontsize=12.5)
+    ax.set_ylabel("Number of samples", fontsize=12.5)
     ax.set_ylim(0, 114)
     ax.set_yticks([0, 25, 50, 75, 100])
     ax.grid(axis="y", linestyle="--", alpha=0.35, color="#b0b0b0")
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
-    ax.legend(loc="upper right", frameon=True, facecolor="white", edgecolor="#d0d0d0", framealpha=0.92, fontsize=8.3)
+    if case["key"] == "quadruped":
+        ax.legend(
+            loc="upper right",
+            ncol=1,
+            frameon=True,
+            facecolor="white",
+            edgecolor="#d0d0d0",
+            framealpha=0.92,
+            fontsize=9.8,
+        )
 
 
 def generate_figures():
@@ -236,7 +246,7 @@ def generate_figures():
 
     # 1. Individual title-less iteration histogram plots (Option 2) for LaTeX subfigures
     for case in cases:
-        fig, ax = plt.subplots(figsize=(4.6, 3.5), dpi=300)
+        fig, ax = plt.subplots(figsize=(6.0, 2.4), dpi=300)
         draw_individual_iteration_histogram(ax, case)
         plt.tight_layout()
         png_path = os.path.join(base_dir, f"benchmark_graph_transform_iterations_{case['key']}.png")
