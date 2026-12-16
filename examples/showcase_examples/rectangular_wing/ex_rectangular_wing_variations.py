@@ -63,6 +63,7 @@ if script_dir not in sys.path:
     sys.path.insert(0, script_dir)
 
 from physics_models.ar_area_bspline import BsplineTargetRegularization
+from physics_models.wave_drag import compute_strip_sweep
 from optimization_analyses.bwb_viscous_ibl import (
     build_ibl_mesh_topology,
     evaluate_bwb_viscous_ibl,
@@ -272,14 +273,13 @@ def _load_base_assets(
     quarter_chord_center = geometry.project(np.array([0.25, 0.0, 0.0]))
 
     # Station y-coordinates: match cubic FFD collocation stations when num_chord_stations > 1
-    eta_stations = np.linspace(0.0, 1.0, num_chord_stations) if num_chord_stations > 1 else np.array([0.0])
     if num_chord_stations > 1 and ffd_degree_spanwise >= 3:
         ref_ffd = construct_ffd_block_around_entities(
             entities=geometry,
             num_coefficients=(num_ffd_chordwise, num_ffd_sections, 2),
             degree=(ffd_degree_chordwise, ffd_degree_spanwise, 1),
         )
-        v_stations = 0.5 + 0.5 * eta_stations
+        v_stations = 0.5 + 0.5 * np.linspace(0.0, 1.0, num_chord_stations)
         station_eval_pts = np.column_stack([
             np.zeros(num_chord_stations),
             v_stations,
@@ -289,17 +289,20 @@ def _load_base_assets(
         chord_station_y = np.clip(np.asarray(station_phys_pts)[:, 1], 0.0, 5.0)
         chord_station_y[0] = 0.0
         chord_station_y[-1] = 5.0
+        eta_stations = chord_station_y / 5.0
     elif num_chord_stations > 1:
         chord_station_y = np.linspace(0.0, 5.0, num_chord_stations)
+        eta_stations = chord_station_y / 5.0
     else:
         chord_station_y = np.array([0.0])
+        eta_stations = np.array([0.0])
 
     chord_le_projections = [geometry.project(np.array([0.0, y_val, 0.0])) for y_val in chord_station_y]
     chord_te_projections = [geometry.project(np.array([1.0, y_val, 0.0])) for y_val in chord_station_y]
 
     # Dense spanwise LE/TE projections for exact trapezoidal planform area
     nx_area = 5
-    ny_area = 25
+    ny_area = 101
     x_grid = np.linspace(0.0, 1.0, nx_area)
     y_grid = np.linspace(-5.0, 5.0, ny_area)
     X_mesh, Y_mesh = np.meshgrid(x_grid, y_grid, indexing='ij')
@@ -397,13 +400,16 @@ def _load_base_assets(
     }
 
     if with_beam:
-        # Full-span 21-node beam mesh (mirrors ex_rectangular_wing_aerostructural_shape_optimization.py)
-        num_beam_nodes = 21
+        # Full-span 29-node beam mesh
+        num_beam_nodes = 29
         y_beam_span = np.linspace(-4.99, 4.99, num_beam_nodes)
         le_beam_phys = np.column_stack([np.zeros(num_beam_nodes), y_beam_span, np.zeros(num_beam_nodes)])
         te_beam_phys = np.column_stack([np.ones(num_beam_nodes), y_beam_span, np.zeros(num_beam_nodes)])
-        upper_beam_seed = np.column_stack([np.full(num_beam_nodes, 0.25), y_beam_span, np.full(num_beam_nodes, 0.05)])
-        lower_beam_seed = np.column_stack([np.full(num_beam_nodes, 0.25), y_beam_span, np.full(num_beam_nodes, -0.05)])
+        num_height_chord_pts = 11
+        x_h_beam = np.linspace(0.05, 0.95, num_height_chord_pts)
+        Xh_beam, Yh_beam = np.meshgrid(x_h_beam, y_beam_span, indexing='ij')
+        upper_beam_seed = np.column_stack([Xh_beam.ravel(), Yh_beam.ravel(), np.full(Xh_beam.size, 0.05)])
+        lower_beam_seed = np.column_stack([Xh_beam.ravel(), Yh_beam.ravel(), np.full(Xh_beam.size, -0.05)])
 
         projected_le_beam = geometry.project(le_beam_phys, plot=False)
         projected_te_beam = geometry.project(te_beam_phys, plot=False)
@@ -428,6 +434,7 @@ def _load_base_assets(
 
         assets.update({
             'num_beam_nodes': num_beam_nodes,
+            'num_height_chord_pts': num_height_chord_pts,
             'projected_le_beam': projected_le_beam,
             'projected_te_beam': projected_te_beam,
             'projected_upper_beam': projected_upper_beam,
@@ -466,11 +473,31 @@ def _load_base_assets(
             num_drag_strips=num_drag_strips,
             y_drag_centers=y_drag_centers_init,
         )
+        # Static mapping from the 100 drag strips to IBL and Stratford mesh stations
+        def _build_drag_to_stations(station_y_arr: np.ndarray) -> np.ndarray:
+            mat = np.zeros((len(station_y_arr), num_drag_strips))
+            for i_st, y_st in enumerate(station_y_arr):
+                if y_st <= y_drag_centers_init[0]:
+                    mat[i_st, 0] = 1.0
+                elif y_st >= y_drag_centers_init[-1]:
+                    mat[i_st, -1] = 1.0
+                else:
+                    k_st = int(np.searchsorted(y_drag_centers_init, y_st) - 1)
+                    t_st = (y_st - y_drag_centers_init[k_st]) / (y_drag_centers_init[k_st + 1] - y_drag_centers_init[k_st])
+                    mat[i_st, k_st] = 1.0 - t_st
+                    mat[i_st, k_st + 1] = t_st
+            return mat
+
+        M_drag_to_stations_ibl = _build_drag_to_stations(ibl_topology['station_span_y'])
+        M_drag_to_stations_stratford = _build_drag_to_stations(stratford_topology['ibl_topology']['station_span_y'])
+
         assets.update({
             'projected_le_drag_mesh': projected_le_drag_mesh,
             'projected_te_drag_mesh': projected_te_drag_mesh,
             'ibl_topology': ibl_topology,
             'stratford_topology': stratford_topology,
+            'M_drag_to_stations_ibl': M_drag_to_stations_ibl,
+            'M_drag_to_stations_stratford': M_drag_to_stations_stratford,
         })
 
     _ASSET_CACHE[cache_key] = assets
@@ -970,6 +997,7 @@ def build_variation_model(
     )
     panel_method.declare_outputs([
         'Cp', 'L', 'Di', 'M', 'panel_forces', 'CL', 'CDi', 'CDi_Trefftz', 'CM', 'V_mag',
+        'panel_area', 'panel_normal',
     ])
 
     recorder.inline = False
@@ -1028,9 +1056,15 @@ def build_variation_model(
         local_chord_beam = 0.5 * (node_chords[:-1] + node_chords[1:])
 
         if with_camber_thickness:
-            raw_heights = csdl.norm(upper_beam - lower_beam, axes=(1,))
+            num_h_pts = assets['num_height_chord_pts']
+            upper_beam_grid = csdl.reshape(upper_beam, (num_h_pts, num_beam_nodes, 3))
+            lower_beam_grid = csdl.reshape(lower_beam, (num_h_pts, num_beam_nodes, 3))
+            raw_heights = csdl.sum(
+                csdl.sqrt(csdl.sum((upper_beam_grid - lower_beam_grid) ** 2, axes=(2,)) + 1e-12),
+                axes=(0,),
+            ) / float(num_h_pts)
             node_heights = 0.01 + (1.0 / 50.0) * csdl.softplus(50.0 * (raw_heights - 0.01))
-            local_height_beam = 0.5 * (node_heights[:-1] + node_heights[1:])
+            local_height_beam = 0.7 * 0.5 * (node_heights[:-1] + node_heights[1:])
         else:
             local_height_beam = 0.10 * local_chord_beam
 
@@ -1088,6 +1122,18 @@ def build_variation_model(
         cp_incomp_node0 = 1.0 - (outputs['V_mag'][0] / cruise_speed) ** 2
         cp_uncut_node0 = cp_incomp_node0 / beta_inf
 
+        le_strip_center = 0.5 * (le_drag_mesh[:-1, :] + le_drag_mesh[1:, :])
+        strip_sweep_le = compute_strip_sweep(le_strip_center)
+        cos_sweep_strips = csdl.cos(strip_sweep_le)
+        cos_sweep_stations_ibl = csdl.matvec(
+            csdl.Variable(value=assets['M_drag_to_stations_ibl']),
+            cos_sweep_strips,
+        )
+        cos_sweep_stations_stratford = csdl.matvec(
+            csdl.Variable(value=assets['M_drag_to_stations_stratford']),
+            cos_sweep_strips,
+        )
+
         ibl_results = evaluate_bwb_viscous_ibl(
             cp_node0=Cp[0],
             dynamic_panel_centers=dynamic_panel_centers,
@@ -1099,6 +1145,9 @@ def build_variation_model(
             strip_area=strip_area,
             total_strip_area=total_strip_area,
             cp_incomp_node0=cp_incomp_node0,
+            cos_sweep_stations=cos_sweep_stations_ibl,
+            panel_normals=outputs['panel_normal'][0],
+            panel_areas=outputs['panel_area'][0],
         )
         CD_viscous = ibl_results['CD_viscous']
 
@@ -1112,6 +1161,7 @@ def build_variation_model(
             rho_smooth_max=40.0,
             cp_unclipped_node0=cp_uncut_node0,
             check_lower_surface=False,
+            cos_sweep_stations=cos_sweep_stations_stratford,
             te_cusp_frac=0.92,
         )
         dv_stratford_constraints = stratford_results['dv_stratford_constraints']
