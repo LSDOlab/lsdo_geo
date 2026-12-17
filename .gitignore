@@ -168,3 +168,11 @@ stored_files/
 *.png
 !docs/src/images/*.png
 *.pdf
+
+# JSON files
+*.json
+
+# Other generated / data files
+*.html
+*.out
+*.msh
