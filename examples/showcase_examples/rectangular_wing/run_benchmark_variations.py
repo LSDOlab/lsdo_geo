@@ -73,7 +73,7 @@ from ex_rectangular_wing_variations import (
 import modopt
 
 
-CANONICAL_FORMULATIONS = ('ar_area', 'chord_span', 'sand', 'direct_manipulation')
+CANONICAL_FORMULATIONS = ('ar_area', 'chord_span', 'direct_manipulation', 'sand')
 
 FORMULATION_META = {
     'ar_area': {
@@ -658,7 +658,10 @@ def plot_variation_benchmark(variation: str, merged: Dict[str, Any] | None = Non
                 linewidth=0.8,
             )
 
-        ylim_top = max(max_pct * 1.25, 115.0 if max_pct > 80.0 else max_pct * 1.35 + 8.0)
+        if variation == 'cl_implicit_pitch':
+            ylim_top = 112.0
+        else:
+            ylim_top = max(max_pct * 1.25, 115.0 if max_pct > 80.0 else max_pct * 1.35 + 8.0)
         for j, f in enumerate(available):
             b_it = int(merged['baseline'][f]['iterations'])
             idx_b = int(np.where(bins == b_it)[0][0])
@@ -668,8 +671,8 @@ def plot_variation_benchmark(variation: str, merged: Dict[str, Any] | None = Non
                 y_dot,
                 color=c_base,
                 edgecolor='black',
-                s=60,
-                marker='D',
+                s=110,
+                marker='*',
                 zorder=5,
                 label='Initial Geometry' if j == len(available) - 1 else None,
             )
@@ -684,6 +687,8 @@ def plot_variation_benchmark(variation: str, merged: Dict[str, Any] | None = Non
         ax.set_xlabel('Major optimization iterations', fontsize=10.5)
         ax.set_ylabel('Percentage of LHS runs [%]', fontsize=10.5)
         ax.set_ylim(0, ylim_top)
+        if variation == 'cl_implicit_pitch':
+            ax.set_yticks([0, 20, 40, 60, 80, 100])
         ax.grid(axis='y', linestyle='--', alpha=0.35, color='#cccccc')
         ax.spines['top'].set_visible(False)
         ax.spines['right'].set_visible(False)
@@ -708,10 +713,11 @@ def plot_variation_benchmark(variation: str, merged: Dict[str, Any] | None = Non
             positions=positions,
             widths=0.46,
             patch_artist=True,
-            showmeans=False,
+            showmeans=True,
             showfliers=False,
             zorder=3,
             medianprops=dict(color='black', linewidth=2.0),
+            meanprops=dict(marker='D', markerfacecolor=c_base, markeredgecolor='black', markersize=6.5, zorder=4),
             whiskerprops=dict(linewidth=1.2, linestyle='--'),
             capprops=dict(linewidth=1.2),
         )
@@ -730,15 +736,19 @@ def plot_variation_benchmark(variation: str, merged: Dict[str, Any] | None = Non
             b_t = float(merged['baseline'][f]['time'])
             max_t = max(max_t, b_t)
             ax.scatter(
-                pos,
+                pos + 0.14,
                 b_t,
                 color=c_base,
                 edgecolor='black',
-                s=80,
-                marker='D',
+                s=130,
+                marker='*',
                 zorder=5,
                 label='Initial Geometry' if pos == positions[0] else None,
             )
+
+        ax.plot([], [], marker='D', color=c_base, markeredgecolor='black', linestyle='None', markersize=6.5, label='Mean')
+        ax.plot([], [], color='black', linewidth=2.0, linestyle='-', label='Median')
+        ax.plot([], [], marker='o', color='gray', markeredgecolor='none', linestyle='None', markersize=5, alpha=0.5, label='LHS samples')
 
         ax.set_xticks(positions)
         ax.set_xticklabels([FORMULATION_META[f]['tick_label'] for f in available], fontsize=9.5)

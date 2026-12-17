@@ -180,8 +180,8 @@ def draw_solve_time_panel(ax, cases):
         )
 
     # Dummy markers for legend
-    ax.plot([], [], marker='D', color='#f1c40f', markeredgecolor='black', linestyle='None', markersize=6.5, label=r'Mean ($\mu$)')
-    ax.plot([], [], color='black', linewidth=2.0, linestyle='-', label=r'Median ($M$)')
+    ax.plot([], [], marker='D', color='#f1c40f', markeredgecolor='black', linestyle='None', markersize=6.5, label='Mean')
+    ax.plot([], [], color='black', linewidth=2.0, linestyle='-', label='Median')
     ax.plot([], [], marker='o', color='gray', markeredgecolor='none', linestyle='None', markersize=5, alpha=0.5, label='LHS evaluations')
 
     ax.set_xticks(positions)
